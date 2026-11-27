@@ -75,5 +75,13 @@ TEST(Gripper, MeasuredSpeedDoesNotUseArmRadians) {
   m.update(1,q,pose); q[1]=.03; m.update(1.06,q,pose);
   ASSERT_TRUE(m.speeds().valid);
   EXPECT_EQ(m.speeds().values[MotionSpeeds::ArmJoint],0);
-  EXPECT_NEAR(m.gripperSpeed(),.5,1e-12);
+  // A 0.03 closure step over 60 ms includes the 50 ms arrival-filter response.
+  const double filtered_speed = (.03/.06)*(1-std::exp(-.06/.05));
+  EXPECT_NEAR(m.gripperSpeed(),filtered_speed,1e-12);
+
+  // Arm-only motion must not leak into the normalized gripper speed either.
+  m.reset(); m.update(2,q,pose); q[0]=.03; m.update(2.06,q,pose);
+  ASSERT_TRUE(m.speeds().valid);
+  EXPECT_NEAR(m.speeds().values[MotionSpeeds::ArmJoint],filtered_speed,1e-12);
+  EXPECT_DOUBLE_EQ(m.gripperSpeed(),0);
 }
