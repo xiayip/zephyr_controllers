@@ -60,6 +60,20 @@ protected:
     for (int k = 0; k < 10; ++k) { executor.spin_some(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
   }
   void update(double dt=.005) { EXPECT_EQ(controller.update(node->now(), rclcpp::Duration::from_seconds(dt)), controller_interface::return_type::OK); }
+  std::string diagnostic_value(const std::string& key) const {
+    if (!last_diagnostic.status.empty())
+      for (const auto& entry : last_diagnostic.status.front().values)
+        if (entry.key == key) return entry.value;
+    return {};
+  }
+  void wait_for_rejection(const std::string& reason) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (diagnostic_value("rejection_reason") != reason && std::chrono::steady_clock::now() < until) {
+      executor.spin_some(); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(diagnostic_value("rejection_reason"), reason);
+    ASSERT_EQ(diagnostic_value("state"), "FAULT");
+  }
   double position() { return *p->get_optional(); }
   double velocity() { return *v->get_optional(); }
   double command_timeout{.04};
@@ -382,4 +396,73 @@ TEST_F(ControllerTest, TrackingFaultPublishesOriginalJointAndValues) {
   EXPECT_DOUBLE_EQ(std::stod(value("reference")), .3);
   EXPECT_DOUBLE_EQ(std::stod(value("limit")), .15);
   EXPECT_DOUBLE_EQ(std::stod(value("joint_position")), .6);
+}
+
+TEST_F(ControllerTest, RejectionDiagnosticsIdentifyEachValidationBranch) {
+  const std::vector<std::string> reasons = {"Servo joint names/order mismatch", "empty Servo trajectory",
+    "invalid Servo header timestamp", "Servo position count mismatch", "invalid Servo point duration",
+    "nonpositive or nonincreasing Servo point time", "nonfinite Servo position",
+    "Servo position outside joint limits", "stale Servo trajectory", "Servo trajectory too far in future"};
+  for (size_t variant = 0; variant < reasons.size(); ++variant) {
+    SCOPED_TRACE(reasons[variant]);
+    ASSERT_EQ(controller.on_deactivate(rclcpp_lifecycle::State()), CB::SUCCESS);
+    ASSERT_EQ(controller.on_activate(rclcpp_lifecycle::State()), CB::SUCCESS);
+    auto msg = message({.32});
+    switch (variant) {
+      case 0: msg.joint_names = {"other"}; break;
+      case 1: msg.points.clear(); break;
+      case 2: msg.header.stamp.sec = -1; break;
+      case 3: msg.points[0].positions.clear(); break;
+      case 4: msg.points[0].time_from_start.sec = -1; break;
+      case 5: msg.points.push_back(msg.points.front()); break;
+      case 6: msg.points[0].positions[0] = NAN; break;
+      case 7: msg.points[0].positions[0] = 3.1; break;
+      case 8: msg.header.stamp = node->now() - rclcpp::Duration::from_seconds(.2); break;
+      case 9: msg.points[0].time_from_start.sec = 1; break;
+    }
+    send_message(msg); update(); wait_for_rejection(reasons[variant]);
+    EXPECT_DOUBLE_EQ(position(), .3); EXPECT_DOUBLE_EQ(velocity(), 0);
+    EXPECT_GE(std::stoll(diagnostic_value("check_ros_ns")), std::stoll(diagnostic_value("receive_ros_ns")));
+    EXPECT_GE(std::stod(diagnostic_value("callback_duration_s")), 0);
+    if (variant == 7) {
+      EXPECT_EQ(diagnostic_value("joint"), "joint1"); EXPECT_EQ(diagnostic_value("rejection_point"), "0");
+      EXPECT_DOUBLE_EQ(std::stod(diagnostic_value("observed")), 3.1);
+      EXPECT_DOUBLE_EQ(std::stod(diagnostic_value("limit")), 3.0);
+    }
+    if (variant == 8) EXPECT_GT(std::stod(diagnostic_value("source_age_s")), command_timeout);
+    if (variant == 9) EXPECT_LT(std::stod(diagnostic_value("source_age_s")), -.05);
+  }
+}
+
+TEST_F(ControllerTest, DelayedCallbackReportsAgeEvenWhenPublishedFresh) {
+  const auto msg = message({.32});
+  publisher->publish(msg);
+  // Keep the receiving executor idle: publication time alone cannot prove freshness.
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  executor.spin_some(); update(); wait_for_rejection("stale Servo trajectory");
+  EXPECT_GE(std::stod(diagnostic_value("source_age_s")), .15);
+  EXPECT_EQ(std::stoll(diagnostic_value("source_ros_ns")), rclcpp::Time(msg.header.stamp).nanoseconds());
+  EXPECT_DOUBLE_EQ(position(), .3); EXPECT_DOUBLE_EQ(velocity(), 0);
+}
+
+TEST_F(ControllerTest, FirstRejectedPacketSurvivesLaterInvalidAndValidPackets) {
+  send({NAN}); send({3.1}); send({.32}); update();
+  wait_for_rejection("nonfinite Servo position");
+  EXPECT_EQ(diagnostic_value("joint"), "joint1");
+  EXPECT_DOUBLE_EQ(position(), .3);
+  ASSERT_EQ(controller.on_deactivate(rclcpp_lifecycle::State()), CB::SUCCESS);
+  ASSERT_EQ(controller.on_activate(rclcpp_lifecycle::State()), CB::SUCCESS);
+  last_diagnostic.status.clear(); send({.32}); update();
+  for (int i = 0; i < 20; ++i) { executor.spin_some(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+  EXPECT_GT(position(), .3);
+  EXPECT_EQ(diagnostic_value("rejection_reason"), "");
+}
+
+TEST_F(ControllerTest, RejectedPacketDoesNotOverwriteEarlierHardwareFault) {
+  ASSERT_TRUE(q->set_value(.6)); update();
+  send({NAN}); update(.05);
+  for (int i = 0; i < 20; ++i) { executor.spin_some(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+  ASSERT_FALSE(last_diagnostic.status.empty());
+  EXPECT_EQ(last_diagnostic.status.front().message, "joint tracking error; reactivation required");
+  EXPECT_EQ(diagnostic_value("rejection_reason"), "");
 }

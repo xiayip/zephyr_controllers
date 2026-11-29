@@ -72,7 +72,9 @@ CallbackReturn TeleopJointController::on_configure(const rclcpp_lifecycle::State
     sampled_target_.resize(joints_.size());
     subscription_ = node->create_subscription<trajectory_msgs::msg::JointTrajectory>(
         "~/joint_trajectory", rclcpp::QoS(1).best_effort().durability_volatile(),
-        [this](trajectory_msgs::msg::JointTrajectory::SharedPtr msg) { receive(std::move(msg)); });
+        [this](trajectory_msgs::msg::JointTrajectory::SharedPtr msg, const rclcpp::MessageInfo& info) {
+          receive(std::move(msg), info);
+        });
     servo_status_subscription_ = node->create_subscription<moveit_msgs::msg::ServoStatus>(
         node->get_parameter("servo_status_topic").as_string(),
         rclcpp::QoS(10).best_effort().durability_volatile(),
@@ -89,7 +91,9 @@ CallbackReturn TeleopJointController::on_configure(const rclcpp_lifecycle::State
     auto& diag = status_pub_->msg_; diag.status.resize(1);
     diag.status[0].name = node->get_name(); diag.status[0].hardware_id = "teleop_joint_controller";
     const std::vector<std::string> keys = {"state", "joint", "observed", "reference", "limit",
-        "joint_position", "joint_reference"};
+        "joint_position", "joint_reference", "rejection_reason", "rejection_point",
+        "receive_ros_ns", "check_ros_ns", "source_ros_ns", "source_age_s", "callback_duration_s",
+        "rmw_source_ns", "rmw_received_ns"};
     diag.status[0].values.resize(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
       diag.status[0].values[i].key = keys[i];
@@ -139,6 +143,7 @@ CallbackReturn TeleopJointController::on_activate(const rclcpp_lifecycle::State&
   if (!read_positions()) return CallbackReturn::ERROR;
   filter_.reset(actual_); target_ = actual_; previous_target_ = actual_;
   seen_command_ = faulted_ = servo_hold_ = timeout_hold_ = false; reason_ = "waiting for fresh Servo positions";
+  fault_is_rejection_ = false; fault_rejection_ = {};
   fault_joint_ = -1; fault_observed_ = fault_reference_ = fault_limit_ = fault_actual_ = fault_output_ = NAN;
   activated_ns_ = steady_now(); last_received_ns_ = last_source_ns_ = 0; status_elapsed_ = 1.0;
   ++current_session_;
@@ -151,39 +156,70 @@ CallbackReturn TeleopJointController::on_deactivate(const rclcpp_lifecycle::Stat
   filter_.stop(); reason_ = "inactive";
   return write() ? CallbackReturn::SUCCESS : CallbackReturn::ERROR;
 }
-void TeleopJointController::receive(const trajectory_msgs::msg::JointTrajectory::SharedPtr msg) {
+void TeleopJointController::receive(const trajectory_msgs::msg::JointTrajectory::SharedPtr msg,
+                                   const rclcpp::MessageInfo& info) {
   const auto session = active_session_.load(); if (!session) return;
+  const auto callback_start = steady_now();
+  RejectedCommand rejected;
+  rejected.session = session;
+  rejected.receive_ros_ns = get_node()->now().nanoseconds();
+  rejected.rmw_source_ns = info.get_rmw_message_info().source_timestamp;
+  rejected.rmw_received_ns = info.get_rmw_message_info().received_timestamp;
+  const auto reject = [&](const char* reason, int point = -1, int joint = -1,
+                          double observed = NAN, double reference = NAN, double limit = NAN) {
+    // Preserve the first rejected packet even if another arrives before update().
+    // Publish details before the existing atomic fault signal; update never waits.
+    if (invalid_session_.load() == session) return;
+    rejected.reason = reason; rejected.point = point; rejected.joint = joint;
+    rejected.observed = observed; rejected.reference = reference; rejected.limit = limit;
+    if (!rejected.check_ros_ns) rejected.check_ros_ns = get_node()->now().nanoseconds();
+    rejected.callback_duration_ns = steady_now() - callback_start;
+    rejected_commands_.writeFromNonRT(rejected);
+    invalid_session_.store(session);
+  };
   // Keep the rolling position window so update() can sample at its own clock.
   // Velocities are intentionally ignored: compressed Servo intervals must not
   // become spline derivatives or be forwarded to the motor velocity reference.
-  bool valid = msg->joint_names == joints_ && !msg->points.empty() &&
-    msg->header.stamp.sec >= 0 && msg->header.stamp.nanosec < 1000000000u;
+  if (msg->joint_names != joints_) { reject("Servo joint names/order mismatch"); return; }
+  if (msg->points.empty()) { reject("empty Servo trajectory"); return; }
+  if (msg->header.stamp.sec < 0 || msg->header.stamp.nanosec >= 1000000000u) {
+    reject("invalid Servo header timestamp"); return;
+  }
   Command command;
   command.session = session;
-  if (valid) {
-    const int64_t header_ns = int64_t(msg->header.stamp.sec) * 1000000000 + msg->header.stamp.nanosec;
-    command.points.reserve(msg->points.size());
-    for (const auto& point : msg->points) {
-      if (point.positions.size() != joints_.size() || point.time_from_start.sec < 0 ||
-          point.time_from_start.nanosec >= 1000000000u) { valid = false; break; }
-      const int64_t stamp_ns = header_ns + int64_t(point.time_from_start.sec) * 1000000000 +
-        point.time_from_start.nanosec;
-      if (stamp_ns <= 0 || (!command.points.empty() && stamp_ns <= command.points.back().stamp_ns)) {
-        valid = false; break;
+  const int64_t header_ns = int64_t(msg->header.stamp.sec) * 1000000000 + msg->header.stamp.nanosec;
+  const auto& endpoint = msg->points.back().time_from_start;
+  if (endpoint.sec >= 0 && endpoint.nanosec < 1000000000u)
+    rejected.source_ros_ns = header_ns + int64_t(endpoint.sec) * 1000000000 + endpoint.nanosec;
+  command.points.reserve(msg->points.size());
+  for (size_t p = 0; p < msg->points.size(); ++p) {
+    const auto& point = msg->points[p];
+    if (point.positions.size() != joints_.size()) {
+      reject("Servo position count mismatch", p, -1, point.positions.size(), joints_.size()); return;
+    }
+    if (point.time_from_start.sec < 0 || point.time_from_start.nanosec >= 1000000000u) {
+      reject("invalid Servo point duration", p); return;
+    }
+    const int64_t stamp_ns = header_ns + int64_t(point.time_from_start.sec) * 1000000000 +
+      point.time_from_start.nanosec;
+    if (stamp_ns <= 0 || (!command.points.empty() && stamp_ns <= command.points.back().stamp_ns)) {
+      reject("nonpositive or nonincreasing Servo point time", p); return;
+    }
+    for (size_t i = 0; i < joints_.size(); ++i) {
+      const double value = point.positions[i];
+      if (!std::isfinite(value)) { reject("nonfinite Servo position", p, i); return; }
+      if (value < lower_[i] || value > upper_[i]) {
+        const double bound = value < lower_[i] ? lower_[i] : upper_[i];
+        reject("Servo position outside joint limits", p, i, value, bound, bound); return;
       }
-      for (size_t i = 0; i < joints_.size(); ++i)
-        valid = valid && std::isfinite(point.positions[i]) &&
-          point.positions[i] >= lower_[i] && point.positions[i] <= upper_[i];
-      if (!valid) break;
-      command.points.push_back(Waypoint{point.positions, stamp_ns});
     }
-    if (valid) {
-      command.source_ns = command.points.back().stamp_ns;
-      const double age = (get_node()->now().nanoseconds() - command.source_ns) * 1e-9;
-      valid = age <= command_timeout_ && age >= -max_period_;
-    }
+    command.points.push_back(Waypoint{point.positions, stamp_ns});
   }
-  if (!valid) { invalid_session_.store(session); return; }
+  command.source_ns = command.points.back().stamp_ns;
+  rejected.check_ros_ns = get_node()->now().nanoseconds();
+  const double age = (rejected.check_ros_ns - command.source_ns) * 1e-9;
+  if (age > command_timeout_) { reject("stale Servo trajectory", -1, -1, age, 0, command_timeout_); return; }
+  if (age < -max_period_) { reject("Servo trajectory too far in future", -1, -1, age, 0, -max_period_); return; }
   if (callback_session_ != session) { callback_session_ = session; callback_source_ns_ = 0; }
   if (command.source_ns <= callback_source_ns_) return;
   callback_source_ns_ = command.source_ns;
@@ -258,7 +294,21 @@ Return TeleopJointController::update(const rclcpp::Time& time, const rclcpp::Dur
   }
   if (!read_positions()) fault("invalid hardware position feedback");
   if (!std::isfinite(dt) || dt <= 0 || dt > max_period_) fault("control update period outside allowed range", -1, dt, 0.0, max_period_);
-  if (invalid_session_.load() == current_session_) fault("invalid or stale Servo positions; reactivation required");
+  if (!faulted_ && invalid_session_.load() == current_session_) {
+    fault("invalid or stale Servo positions; reactivation required");
+    fault_is_rejection_ = true;
+  }
+  if (fault_is_rejection_ && !fault_rejection_.reason) {
+    const auto* rejected = rejected_commands_.readFromRT();
+    if (rejected && rejected->session == current_session_) {
+      fault_rejection_ = *rejected;
+      reason_ = rejected->reason;
+      fault_joint_ = rejected->joint;
+      fault_observed_ = rejected->observed; fault_reference_ = rejected->reference; fault_limit_ = rejected->limit;
+      if (fault_joint_ >= 0) { fault_actual_ = actual_[fault_joint_]; fault_output_ = filter_.position[fault_joint_]; }
+      status_elapsed_ = 1.0;
+    }
+  }
   // Check the old receipt before accepting a queued packet, so a packet arriving
   // just ahead of update() still has to pass the recovery proximity check.
   if (!faulted_ && seen_command_ && (now - last_received_ns_) * 1e-9 > command_timeout_) {
@@ -374,6 +424,22 @@ void TeleopJointController::publish(const rclcpp::Time& time, double dt) {
     const double details[] = {fault_observed_, fault_reference_, fault_limit_, fault_actual_, fault_output_};
     for (size_t i = 0; i < 5; ++i)
       m.status[0].values[i + 2].value = faulted_ && std::isfinite(details[i]) ? std::to_string(details[i]) : "";
+    auto& values = m.status[0].values;
+    const auto& rejected = fault_rejection_;
+    for (size_t i = 7; i < values.size(); ++i) values[i].value.clear();
+    if (rejected.reason) {
+      values[7].value = rejected.reason;
+      if (rejected.point >= 0) values[8].value = std::to_string(rejected.point);
+      values[9].value = std::to_string(rejected.receive_ros_ns);
+      values[10].value = std::to_string(rejected.check_ros_ns);
+      if (rejected.source_ros_ns > 0) {
+        values[11].value = std::to_string(rejected.source_ros_ns);
+        values[12].value = std::to_string((rejected.check_ros_ns - rejected.source_ros_ns) * 1e-9);
+      }
+      values[13].value = std::to_string(rejected.callback_duration_ns * 1e-9);
+      if (rejected.rmw_source_ns > 0) values[14].value = std::to_string(rejected.rmw_source_ns);
+      if (rejected.rmw_received_ns > 0) values[15].value = std::to_string(rejected.rmw_received_ns);
+    }
     status_pub_->unlockAndPublish(); status_elapsed_ = 0.0;
   }
 }

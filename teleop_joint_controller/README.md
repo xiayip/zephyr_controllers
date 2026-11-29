@@ -79,6 +79,20 @@ FAULT diagnostics preserve the first triggering joint and observed/reference/lim
 values, plus that joint's hardware and commanded positions. RobotStateManager logs
 these fields, holding reasons and recovery transitions outside the control update.
 Joint position/error values are radians; timeout/update-period values are seconds.
+Trajectory validation faults additionally preserve the first rejected packet's
+`rejection_reason`, zero-based `rejection_point`, `receive_ros_ns` (callback entry),
+`check_ros_ns` (validation), `source_ros_ns` (last waypoint), `source_age_s` and
+steady-clock `callback_duration_s`. The existing joint/observed/reference/limit
+fields identify position violations or the rejected age and its threshold.
+These fields distinguish a late callback from malformed data; a recorder's own
+reception timestamp cannot measure latency inside this controller. They clear
+on reactivation, never override an earlier unrelated fault, and do not change
+the existing rejection or recovery policy. Diagnostics use the existing bounded
+publication path; no per-message logging is added to the control loop.
+When provided by the middleware, `rmw_source_ns` and `rmw_received_ns` also retain
+the DDS publication/reception timestamps. Missing/zero timestamps are left blank.
+Compare them with callback entry only when the ROS and middleware clocks share
+the same time base (the Z2 runtime uses system time, not simulated time).
 Official Servo must permit a valid command before recovery. A truly singular
 configuration may remain blocked by Servo even though teleop stays active.
 

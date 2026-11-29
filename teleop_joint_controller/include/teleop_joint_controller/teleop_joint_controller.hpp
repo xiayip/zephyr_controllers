@@ -42,8 +42,16 @@ private:
     bool active{false};
     int code{0};
   };
+  struct RejectedCommand {
+    uint64_t session{0};
+    const char* reason{nullptr};
+    int point{-1}, joint{-1};
+    double observed{NAN}, reference{NAN}, limit{NAN};
+    int64_t receive_ros_ns{0}, check_ros_ns{0}, source_ros_ns{0}, callback_duration_ns{0};
+    int64_t rmw_source_ns{0}, rmw_received_ns{0};
+  };
   static int64_t steady_now();
-  void receive(const trajectory_msgs::msg::JointTrajectory::SharedPtr msg);
+  void receive(const trajectory_msgs::msg::JointTrajectory::SharedPtr msg, const rclcpp::MessageInfo& info);
   void receive_servo_status(const moveit_msgs::msg::ServoStatus::SharedPtr msg);
   void fault(const char* reason, int joint = -1,
              double observed = std::numeric_limits<double>::quiet_NaN(),
@@ -60,6 +68,8 @@ private:
   double command_timeout_{0.1}, startup_timeout_{1.0}, max_period_{0.05};
   double max_target_step_{0.15}, max_tracking_error_{0.15};
   bool seen_command_{false}, faulted_{false}, servo_hold_{false}, timeout_hold_{false};
+  bool fault_is_rejection_{false};
+  RejectedCommand fault_rejection_;
   const char* reason_{"inactive"};
   int fault_joint_{-1};
   double fault_observed_{NAN}, fault_reference_{NAN}, fault_limit_{NAN};
@@ -78,6 +88,7 @@ private:
   ServoHoldState callback_servo_hold_;
   realtime_tools::RealtimeBuffer<ServoHoldState> servo_hold_state_;
   realtime_tools::RealtimeBuffer<Command> commands_;
+  realtime_tools::RealtimeBuffer<RejectedCommand> rejected_commands_;
   rclcpp::Subscription<trajectory_msgs::msg::JointTrajectory>::SharedPtr subscription_;
   rclcpp::Subscription<moveit_msgs::msg::ServoStatus>::SharedPtr servo_status_subscription_;
   using State = control_msgs::msg::JointTrajectoryControllerState;
