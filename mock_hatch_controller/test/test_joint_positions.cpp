@@ -4,9 +4,9 @@
 #include <thread>
 #include <hardware_interface/loaned_command_interface.hpp>
 #include <hardware_interface/loaned_state_interface.hpp>
-#include "normalized_position_controller/normalized_position_controller.hpp"
+#include "mock_hatch_controller/mock_hatch_controller.hpp"
 
-using normalized_position_controller::NormalizedPositionController;
+using mock_hatch_controller::MockHatchController;
 using CB = controller_interface::CallbackReturn;
 using RT = controller_interface::return_type;
 const std::string model = R"(<robot name="test">
@@ -15,9 +15,14 @@ const std::string model = R"(<robot name="test">
 <axis xyz="0 1 0"/><limit lower="0" upper="2" effort="1" velocity="0.5"/></joint>
 <joint name="cover" type="revolute"><parent link="base"/><child link="cover"/>
 <axis xyz="0 0 -1"/><limit lower="-1.5" upper="0" effort="1" velocity="0.3"/></joint>
+<ros2_control name="CargoSystem" type="system">
+<hardware><plugin>mock_components/GenericSystem</plugin></hardware>
+<joint name="hatch"><command_interface name="position"/><state_interface name="position"/></joint>
+<joint name="cover"><command_interface name="position"/><state_interface name="position"/></joint>
+</ros2_control>
 </robot>)";
 
-class NormalizedTest : public ::testing::Test {
+class JointPositionsTest : public ::testing::Test {
 protected:
   static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
   static void TearDownTestSuite() { rclcpp::shutdown(); }
@@ -66,7 +71,7 @@ protected:
     }
   }
   double q(std::size_t i) { return *commands[i]->get_optional(); }
-  NormalizedPositionController controller;
+  MockHatchController controller;
   std::vector<hardware_interface::CommandInterface::SharedPtr> commands;
   std::vector<hardware_interface::StateInterface::SharedPtr> states;
   rclcpp::Node::SharedPtr node;
@@ -76,7 +81,7 @@ protected:
   std::vector<double> normalized;
 };
 
-TEST_F(NormalizedTest, StartsAtFeedbackAndMapsIndependentEndpoints) {
+TEST_F(JointPositionsTest, StartsAtFeedbackAndMapsIndependentEndpoints) {
   cycle(10); EXPECT_DOUBLE_EQ(q(0), .2); EXPECT_DOUBLE_EQ(q(1), -.3);
   send({1., .2}); cycle(500);
   EXPECT_DOUBLE_EQ(q(0), 2.); EXPECT_DOUBLE_EQ(q(1), -.3);
@@ -85,7 +90,7 @@ TEST_F(NormalizedTest, StartsAtFeedbackAndMapsIndependentEndpoints) {
   send({0., 0.}); cycle(510);
   EXPECT_DOUBLE_EQ(q(0), 0.); EXPECT_DOUBLE_EQ(q(1), 0.);
 }
-TEST_F(NormalizedTest, RespectsEachVelocityAndBoundsLargePeriods) {
+TEST_F(JointPositionsTest, RespectsEachVelocityAndBoundsLargePeriods) {
   send({1., 1.}); cycle();
   EXPECT_NEAR(q(0), .205, 1e-12); EXPECT_NEAR(q(1), -.303, 1e-12);
   cycle(1, 1000.);
@@ -93,7 +98,7 @@ TEST_F(NormalizedTest, RespectsEachVelocityAndBoundsLargePeriods) {
   cycle(1, 0.); cycle(1, -.1);
   EXPECT_NEAR(q(0), .255, 1e-12); EXPECT_NEAR(q(1), -.333, 1e-12);
 }
-TEST_F(NormalizedTest, InvalidTargetsHoldBothAndCancelOldTargets) {
+TEST_F(JointPositionsTest, InvalidTargetsHoldBothAndCancelOldTargets) {
   for (auto values : std::vector<std::vector<double>>{{-.1,0.}, {1.1,0.}, {NAN,0.}, {0.,INFINITY}, {1.}, {}}) {
     send({1., 1.}); cycle(10);
     const auto a=q(0), b=q(1);
@@ -101,7 +106,7 @@ TEST_F(NormalizedTest, InvalidTargetsHoldBothAndCancelOldTargets) {
     EXPECT_DOUBLE_EQ(q(0), a); EXPECT_DOUBLE_EQ(q(1), b);
   }
 }
-TEST_F(NormalizedTest, ReactivationDiscardsLatchedAndInactiveCommands) {
+TEST_F(JointPositionsTest, ReactivationDiscardsLatchedAndInactiveCommands) {
   send({1., 1.}); cycle(10);
   const auto a=q(0), b=q(1);
   ASSERT_EQ(controller.on_deactivate(rclcpp_lifecycle::State()), CB::SUCCESS);
@@ -112,13 +117,13 @@ TEST_F(NormalizedTest, ReactivationDiscardsLatchedAndInactiveCommands) {
   send({0.,0.}); cycle(500);
   EXPECT_DOUBLE_EQ(q(0),0.); EXPECT_DOUBLE_EQ(q(1),0.);
 }
-TEST_F(NormalizedTest, PublishesNormalizedMeasuredStates) {
+TEST_F(JointPositionsTest, PublishesNormalizedMeasuredStates) {
   send({.5, .5}); cycle(500);
   for (int i=0; i<20; ++i) { cycle(); spin(); }
   ASSERT_EQ(normalized.size(),2u);
   EXPECT_NEAR(normalized[0], .5, 1e-12); EXPECT_NEAR(normalized[1], .5, 1e-12);
 }
-TEST_F(NormalizedTest, InvalidFeedbackFailsBeforeWritingCommands) {
+TEST_F(JointPositionsTest, InvalidFeedbackFailsBeforeWritingCommands) {
   send({1.,1.}); cycle(); const auto a=q(0), b=q(1);
   ASSERT_TRUE(states[1]->set_value(std::numeric_limits<double>::quiet_NaN()));
   EXPECT_EQ(controller.update(node->now(), rclcpp::Duration::from_seconds(.01)), RT::ERROR);
@@ -126,16 +131,16 @@ TEST_F(NormalizedTest, InvalidFeedbackFailsBeforeWritingCommands) {
   EXPECT_EQ(controller.on_activate(rclcpp_lifecycle::State()), CB::ERROR);
   ASSERT_TRUE(states[1]->set_value(-.3));
 }
-TEST_F(NormalizedTest, RejectsInvalidConfiguration) {
+TEST_F(JointPositionsTest, RejectsInvalidConfiguration) {
   for (const auto & opts : {options({"hatch","hatch"}), options({"missing","cover"}),
                            options({"hatch","cover"},{0.}), options({"hatch","cover"},{1.,0.}),
                            options({"hatch","cover"},{NAN,0.})}) {
-    NormalizedPositionController other;
+    MockHatchController other;
     ASSERT_EQ(other.init("bad_normalized", model, 200, "", opts), RT::OK);
     EXPECT_EQ(other.on_configure(rclcpp_lifecycle::State()), CB::ERROR);
   }
 }
-TEST_F(NormalizedTest, RejectsMimicAndZeroVelocity) {
+TEST_F(JointPositionsTest, RejectsMimicAndZeroVelocity) {
   for (const bool mimic : {false,true}) {
     std::string xml=model;
     if (mimic) {
@@ -144,7 +149,7 @@ TEST_F(NormalizedTest, RejectsMimicAndZeroVelocity) {
       const auto index=xml.find("velocity=\"0.5\"");
       xml.replace(index,std::string("velocity=\"0.5\"").size(),"velocity=\"0\"");
     }
-    NormalizedPositionController other;
+    MockHatchController other;
     ASSERT_EQ(other.init("bad_model",xml,200,"",options()),RT::OK);
     EXPECT_EQ(other.on_configure(rclcpp_lifecycle::State()),CB::ERROR);
   }

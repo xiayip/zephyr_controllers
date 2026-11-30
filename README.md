@@ -218,9 +218,9 @@ Apache-2.0
 
 xiayip (yipeng.xia@hotmail.com)
 
-## Normalized joint position targets
+## Mock hatch control
 
-[`normalized_position_controller`](normalized_position_controller/README.md)
-accepts an independent 0..1 target for each configured joint, maps the closed
-and open URDF endpoints to physical positions, and respects each velocity limit.
-It works with standard position hardware interfaces, including GenericSystem.
+[`mock_hatch_controller`](mock_hatch_controller/README.md) directly serves
+`/hatch/move` (`zephyr_msgs/action/MoveHatch`) for two GenericSystem cargo joints.
+It owns normalized endpoint mapping, independent URDF velocity limits, measured
+state publication and action lifecycle handling in one controller.
