@@ -217,3 +217,10 @@ Apache-2.0
 ## Maintainer
 
 xiayip (yipeng.xia@hotmail.com)
+
+## Normalized joint position targets
+
+[`normalized_position_controller`](normalized_position_controller/README.md)
+accepts an independent 0..1 target for each configured joint, maps the closed
+and open URDF endpoints to physical positions, and respects each velocity limit.
+It works with standard position hardware interfaces, including GenericSystem.

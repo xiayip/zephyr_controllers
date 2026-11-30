@@ -1,0 +1,7 @@
+<library path="normalized_position_controller">
+  <class name="normalized_position_controller/NormalizedPositionController"
+         type="normalized_position_controller::NormalizedPositionController"
+         base_class_type="controller_interface::ControllerInterface">
+    <description>Independent 0..1 targets with URDF endpoint mapping and joint velocity limits.</description>
+  </class>
+</library>
