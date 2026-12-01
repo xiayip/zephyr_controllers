@@ -108,12 +108,12 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         if (!std::isfinite(policy_max_age_) || policy_max_age_ <= 0.0 ||
             !std::isfinite(collision_check_timeout_) || collision_check_timeout_ <= 0.0)
             throw std::runtime_error("Policy and collision timeouts must be finite and positive");
-        // Production defaults must not allocate prediction meshes or record CSV.
-        // Only hardware-checked mock launch profiles opt into these diagnostics.
+        // Prediction meshes and CSV recording remain restricted to mock runs.
+        // The optional control_sample publisher below is preallocated and uses
+        // a nonblocking realtime handoff, so hardware trials can observe the
+        // nominal versus limited command without enabling mock behavior.
         mock_debug_enabled_ = auto_declare("mock_debug_enabled", false);
         const bool control_diagnostics_enabled = auto_declare("control_diagnostics_enabled", false);
-        if (control_diagnostics_enabled && !mock_debug_enabled_)
-            throw std::runtime_error("Control diagnostics are mock-only");
         prediction_visualization_enabled_ = auto_declare("prediction_visualization_enabled", false);
         // Declare dir before enabled so both can be applied together from yaml/callback.
         traj_record_dir_ = auto_declare("traj_record_dir", std::string("/tmp/traj_record"));
@@ -322,8 +322,12 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         if (interface_->isSelfCollisionEnabled() && !std::isfinite(interface_->getSelfCollisionMinimumDistance()))
             throw std::runtime_error("Self-collision distance threshold must be finite");
 
-        mpc_observation_publisher_ = node_->create_publisher<ocs2_msgs::msg::MpcObservation>(
+        auto observation_publisher = node_->create_publisher<ocs2_msgs::msg::MpcObservation>(
             robot_name_ + "_mpc_observation", 1);
+        mpc_observation_publisher_ = std::make_shared<
+            realtime_tools::RealtimePublisher<ocs2_msgs::msg::MpcObservation>>(observation_publisher);
+        mpc_observation_publisher_->msg_.state.value.resize(info.stateDim);
+        mpc_observation_publisher_->msg_.input.value.resize(info.inputDim);
         if (mock_debug_enabled_)
             solve_time_publisher_ = node_->create_publisher<std_msgs::msg::Float64>("~/solve_time_ms", 10);
         if (control_diagnostics_enabled)
@@ -390,6 +394,19 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             model.lowerPositionLimit.tail(controlled_count), model.upperPositionLimit.tail(controlled_count));
         pose_reference_manager_->configureGripper(gripper_);
         pose_reference_manager_->subscribe(node_);
+        teleop_output_ = node_->get_parameter("teleop.enabled").as_bool();
+        if (teleop_output_) {
+            if (mobile_base_enabled_ || gripper_.enabled() || model.nq != static_cast<int>(joint_names_.size()))
+                throw std::invalid_argument("Teleop MPC requires a fixed-base arm-only model");
+            const auto lower = model.lowerPositionLimit, upper = model.upperPositionLimit;
+            teleop_limits_.configure(auto_declare("teleop.max_velocity", std::vector<double>{}),
+                auto_declare("teleop.max_acceleration", std::vector<double>{}),
+                std::vector<double>(lower.data(), lower.data()+lower.size()),
+                std::vector<double>(upper.data(), upper.data()+upper.size()),
+                auto_declare("teleop.max_tracking_error", 0.15),
+                auto_declare("teleop.reference_response_time", 0.01));
+            teleop_measured_.resize(joint_names_.size()); teleop_target_.resize(joint_names_.size());
+        }
         runtime_profile_ = std::make_shared<RuntimeMotionProfile>(RuntimeProfileConfig{}, base_kinematics);
         pose_reference_manager_->setRuntimeProfile(runtime_profile_);
         // Extend a copy of the upstream problem through public APIs only.
@@ -485,7 +502,12 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         {
             const auto& name = param.get_name();
             const auto frozen = initialization_parameters_.find(name);
-            if (frozen != initialization_parameters_.end() &&
+            if (name.rfind("teleop.", 0) == 0 && node_->has_parameter(name) &&
+                param.get_parameter_value() != node_->get_parameter(name).get_parameter_value())
+            {
+                result.reason = name + " is initialization-only; reload the controller";
+            }
+            else if (frozen != initialization_parameters_.end() &&
                 param.get_parameter_value() != frozen->second)
             {
                 result.reason = name + " is initialization-only; change the launch/YAML configuration and reload the controller";
@@ -801,9 +823,16 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         }
         {
             auto pub_scope = rt_timing_.scope(&rt_timing_.eval_obs_pub_us);
-            if (shouldPublishDds(time))
+            if (shouldPublishDds(time) && mpc_observation_publisher_->trylock())
             {
-                mpc_observation_publisher_->publish(ros_msg_conversions::createObservationMsg(observation_));
+                // Never wait for DDS or allocate diagnostic messages on the
+                // controller thread. A busy publisher drops this sample.
+                auto& msg = mpc_observation_publisher_->msg_;
+                msg.time = observation_.time;
+                msg.mode = observation_.mode;
+                std::copy_n(observation_.state.data(), msg.state.value.size(), msg.state.value.begin());
+                std::copy_n(observation_.input.data(), msg.input.value.size(), msg.input.value.begin());
+                mpc_observation_publisher_->unlockAndPublish();
             }
         }
 
@@ -844,6 +873,22 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             holdLastSentPositions();
             return false;
         }
+        if (teleop_output_) {
+            // Evaluate policy readiness while gated, but never move the arm
+            // before the explicit stream handshake (even for soft-limit costs).
+            if (!motion_runtime_->teleop_enabled.load()) return holdLastSentPositions();
+            std::copy_n(measured_observation_.state.data(), joint_names_.size(), teleop_measured_.begin());
+            std::copy_n(future_state.data(), joint_names_.size(), teleop_target_.begin());
+            if (!teleop_limits_.stepPosition(teleop_measured_, teleop_target_, control_period_sec_)) {
+                RCLCPP_ERROR(node_->get_logger(), "Teleop joint tracking/position limit; holding");
+                holdLastSentPositions();
+                return false;
+            }
+            for (size_t i=0; i<joint_names_.size(); ++i) {
+                arm_command[i] = teleop_limits_.position[i];
+                future_input[i] = teleop_limits_.speed[i];
+            }
+        }
         // Validate all commands before writing any base or arm output.
         if (mixed)
         {
@@ -872,7 +917,8 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         }
         // Recheck immediately before writes: a profile request may have arrived
         // since updatePolicy() and torque validation.
-        if (!profileOutputReady())
+        if (!profileOutputReady() || (teleop_output_ &&
+                (!motion_runtime_->teleop_enabled.load() || motion_runtime_->stopRequested())))
         {
             holdLastSentPositions();
             return true;
@@ -982,8 +1028,11 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
 
     bool CtrlComponent::holdLastSentPositions() const
     {
+        const bool teleop_held = !teleop_output_ ||
+            teleop_limits_.hold(ctrl_interfaces_.last_sent_joint_positions_);
         const bool base_held = stopMobileBase();
-        return holdJointPositions() && base_held;
+        const bool joints_held = holdJointPositions();
+        return teleop_held && joints_held && base_held;
     }
 
     bool CtrlComponent::holdForDeactivation() const

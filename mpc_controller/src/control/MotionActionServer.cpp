@@ -19,6 +19,7 @@ bool validPose(const geometry_msgs::msg::Pose& p) {
 const char* reasonText(uint16_t reason) {
   switch (reason) {
     case MotionStatus::NONE: return "Ready";
+    case MotionStatus::TIMED_OUT: return "Motion or teleop target stream timed out";
     case MotionStatus::CONTROLLER_INACTIVE: return "Controller inactive";
     case MotionStatus::FEEDBACK_UNAVAILABLE: return "Measured feedback unavailable or stale";
     case MotionStatus::SOLVER_FAILED: return "MPC solve failed";
@@ -60,6 +61,26 @@ MotionActionServer::MotionActionServer(rclcpp_lifecycle::LifecycleNode::SharedPt
             }
         return result;
       });
+  runtime_->teleop_mode = node_->get_parameter("teleop.enabled").as_bool();
+  if (runtime_->teleop_mode) {
+    const auto positive = [this](const char* name, double value) {
+      const double result = node_->declare_parameter(name, value);
+      if (!std::isfinite(result) || result <= 0) throw std::invalid_argument(name);
+      return result;
+    };
+    runtime_->teleop_timeout_ns = static_cast<int64_t>(positive("teleop.command_timeout", 0.1) * 1e9);
+    teleop_max_age_ = positive("teleop.max_message_age", 0.1);
+    teleop_start_translation_ = positive("teleop.start_translation", 0.01);
+    teleop_start_rotation_ = positive("teleop.start_rotation", 0.05);
+    teleop_sub_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
+        "~/teleop_target", rclcpp::QoS(1).best_effort(),
+        [this](const geometry_msgs::msg::PoseStamped& p) { teleopTarget(p); });
+    teleop_service_ = node_->create_service<std_srvs::srv::SetBool>("~/enable_teleop",
+        [this](std_srvs::srv::SetBool::Request::SharedPtr request,
+               std_srvs::srv::SetBool::Response::SharedPtr response) {
+          teleopEnable(request->data, *response);
+        });
+  }
   status_pub_ = node_->create_publisher<MotionStatus>("~/motion_status", rclcpp::QoS(1).transient_local());
   server_ = rclcpp_action::create_server<Action>(node_, "~/execute_motion",
       [this](const auto& id, auto request) { return goal(id, request); },
@@ -79,6 +100,61 @@ MotionActionServer::MotionActionServer(rclcpp_lifecycle::LifecycleNode::SharedPt
         response->message = "Stop requested; wait for motion_status IDLE (or inspect FAULT), no resume needed";
       });
   timer_ = node_->create_wall_timer(std::chrono::milliseconds(50), [this] { tick(); });
+}
+
+void MotionActionServer::teleopTarget(const geometry_msgs::msg::PoseStamped& p) {
+  const auto sample = runtime_->samples.read();
+  if (p.header.stamp.sec < 0 || p.header.stamp.nanosec >= 1000000000U) return;
+  const int64_t stamp = rclcpp::Time(p.header.stamp).nanoseconds();
+  const double age = (node_->now().nanoseconds() - stamp) * 1e-9;
+  if (!runtime_->active || !fresh(sample) || sample.state != MotionStatus::IDLE ||
+      stopping_ || runtime_->stopRequested() || p.header.frame_id != reference_->referenceFrame() ||
+      stamp <= 0 || age < -0.05 || age > teleop_max_age_ || !validPose(p.pose)) return;
+  const auto epoch = runtime_->activation_epoch.load();
+  if (teleop_epoch_ == epoch && stamp <= teleop_target_stamp_) return;
+  teleop_epoch_ = epoch;
+  teleop_target_ = p;
+  teleop_target_stamp_ = stamp;
+  teleop_target_received_ = motionSteadyNs();
+  if (runtime_->teleop_enabled.load() && reference_->acceptStreamingPose(p))
+    runtime_->teleop_received_ns.store(teleop_target_received_);
+}
+void MotionActionServer::teleopEnable(bool enable, std_srvs::srv::SetBool::Response& response) {
+  const auto sample = runtime_->samples.read();
+  if (!enable) {
+    runtime_->teleop_enabled.store(false);
+    teleop_target_received_ = 0;
+    if (!runtime_->active) {
+      const auto epoch = runtime_->activation_epoch.load();
+      response.success = epoch == 0 || runtime_->stopped_epoch.load() == epoch;
+    } else if (!teleop_disable_pending_) {
+      teleop_disable_pending_ = true;
+      stop(MotionStatus::CANCELED, "Teleop disabled; confirming stop");
+    } else if (!stopping_ && !runtime_->stopRequested() && fresh(sample) && stopped(sample)) {
+      response.success = true;
+      teleop_disable_pending_ = false;
+    }
+    if (response.success) teleop_disable_pending_ = false;
+    response.message = response.success ? "Teleop gated and stop confirmed" : "Waiting for teleop stop confirmation";
+    return;
+  }
+  response.message = "Waiting for current policy and fresh near-current teleop target";
+  if (!runtime_->active || stopping_ || runtime_->stopRequested() || teleop_disable_pending_ ||
+      !fresh(sample) || sample.state != MotionStatus::IDLE ||
+      teleop_epoch_ != runtime_->activation_epoch.load() || teleop_target_received_ <= 0 ||
+      motionSteadyNs() - teleop_target_received_ > runtime_->teleop_timeout_ns) return;
+  const auto& p = teleop_target_.pose;
+  const double translation = (Eigen::Vector3d(sample.pose[0], sample.pose[1], sample.pose[2]) -
+      Eigen::Vector3d(p.position.x, p.position.y, p.position.z)).norm();
+  const double rotation = Eigen::Quaterniond(sample.pose[6], sample.pose[3], sample.pose[4], sample.pose[5])
+      .angularDistance(Eigen::Quaterniond(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z));
+  if (!runtime_->teleop_enabled.load() &&
+      (translation > teleop_start_translation_ || rotation > teleop_start_rotation_)) return;
+  if (!reference_->acceptStreamingPose(teleop_target_)) return;
+  runtime_->teleop_received_ns.store(teleop_target_received_);
+  runtime_->teleop_enabled.store(true);
+  response.success = true;
+  response.message = "Teleop tracking enabled";
 }
 
 bool MotionActionServer::fresh(const MotionSample& sample) const {
@@ -109,6 +185,7 @@ rclcpp_action::GoalResponse MotionActionServer::goal(
     RCLCPP_WARN(node_->get_logger(), "Motion rejected: %s", why);
     return rclcpp_action::GoalResponse::REJECT;
   };
+  if (runtime_->teleop_mode) return reject("teleop instance does not accept finite Actions");
   if (reserved_ || handle_ || runtime_->stopRequested()) return reject("another motion owns the controller");
   const auto sample = runtime_->samples.read();
   if (!runtime_->active || sample.state != MotionStatus::IDLE || !fresh(sample))
@@ -166,6 +243,8 @@ void MotionActionServer::accepted(std::shared_ptr<Handle> handle) {
               g.timeout == 0 ? "automatic" : "explicit");
 }
 void MotionActionServer::stop(uint16_t reason, const std::string& message) {
+  runtime_->teleop_enabled.store(false);
+  teleop_target_received_ = 0;
   if (stopping_) return;
   if (!handle_) activation_epoch_ = runtime_->activation_epoch.load();
   stopping_ = true;
@@ -199,6 +278,11 @@ void MotionActionServer::finish(bool success, const MotionSample& sample) {
 void MotionActionServer::tick() {
   auto sample = runtime_->samples.read();
   const auto now = motionSteadyNs();
+  if (runtime_->teleop_mode && runtime_->teleop_enabled.load() &&
+      (!runtime_->active || !fresh(sample) || sample.state == MotionStatus::FAULT ||
+       teleop_epoch_ != runtime_->activation_epoch.load())) {
+    stop(sample.reason ? sample.reason : MotionStatus::FEEDBACK_UNAVAILABLE, "Teleop feedback/policy lost");
+  }
   MotionStatus status;
   status.header.stamp = node_->now();
   status.header.frame_id = reference_->referenceFrame();

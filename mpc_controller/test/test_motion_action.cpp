@@ -14,9 +14,11 @@ protected:
   using Handle = rclcpp_action::ClientGoalHandle<Action>;
   static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
   static void TearDownTestSuite() { rclcpp::shutdown(); }
+  virtual bool teleopMode() const { return false; }
   void SetUp() override {
     node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(
-        "controller", "/motion_test", rclcpp::NodeOptions().use_global_arguments(false));
+        "controller", "/motion_test", rclcpp::NodeOptions().use_global_arguments(false)
+            .parameter_overrides({rclcpp::Parameter("teleop.enabled", teleopMode())}));
     wrapped = std::make_shared<ocs2::ReferenceManager>();
     reference = std::make_shared<TcpReferenceManager>(wrapped, "base", "tcp", 9);
     reference->configureWholeBody(true,{"joint1","joint2","joint3","joint4","joint5","joint6"},
@@ -447,4 +449,65 @@ TEST_F(MotionActionTest, SettlingThresholdsCannotBeSilentlyChangedOnline) {
   EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("settle_tcp_linear_velocity", 0.2)).successful);
   EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("settle_joint_velocity", "invalid")).successful);
   EXPECT_DOUBLE_EQ(node->get_parameter("settle_tcp_linear_velocity").as_double(), 0.005);
+}
+
+namespace {
+class TeleopMotionTest : public MotionActionTest {
+protected:
+  bool teleopMode() const override { return true; }
+  std_srvs::srv::SetBool::Response::SharedPtr enable(bool value) {
+    auto c=node->create_client<std_srvs::srv::SetBool>("/motion_test/controller/enable_teleop");
+    if (!c->wait_for_service(1s)) return {};
+    auto request=std::make_shared<std_srvs::srv::SetBool::Request>(); request->data=value;
+    auto f=c->async_send_request(request);
+    if (!wait(f)) return {};
+    return f.get();
+  }
+  void publishTarget(double z=0.3, double age=0) {
+    auto pub=node->create_publisher<geometry_msgs::msg::PoseStamped>("/motion_test/controller/teleop_target",1);
+    pub->on_activate();
+    pump(20ms);
+    auto p=goal().target; p.pose.position.z=z;
+    p.header.stamp=node->now()-rclcpp::Duration::from_seconds(age);
+    pub->publish(p); pump(10ms);
+  }
+};
+}
+TEST_F(TeleopMotionTest, RequiresFreshNearCurrentTargetAndPolicy) {
+  EXPECT_FALSE(enable(true)->success);
+  publishTarget(0.5); EXPECT_FALSE(enable(true)->success);
+  publishTarget(0.3,1.0); EXPECT_FALSE(enable(true)->success);
+  publishTarget();
+  EXPECT_TRUE(enable(true)->success);
+  EXPECT_TRUE(runtime->teleop_enabled.load());
+  EXPECT_GT(runtime->teleop_received_ns.load(),0);
+  sample.state=MotionStatus::INITIALIZING; refresh();
+  EXPECT_FALSE(enable(true)->success);
+}
+TEST_F(TeleopMotionTest, ContinuousStampedInputDoesNotGenerateFourSecondPath) {
+  publishTarget(); ASSERT_TRUE(enable(true)->success);
+  publishTarget(0.31); commit();
+  const auto& reference_target=wrapped->getTargetTrajectories();
+  ASSERT_EQ(reference_target.stateTrajectory.size(),1U);
+  EXPECT_NEAR(reference_target.stateTrajectory.back()[2],0.31,1e-9);
+  EXPECT_FALSE(send(goal())); // no competing finite Action
+}
+TEST_F(TeleopMotionTest, DisableWaitsForHoldAndMeasuredStandstill) {
+  publishTarget(); ASSERT_TRUE(enable(true)->success);
+  EXPECT_FALSE(enable(false)->success);
+  EXPECT_FALSE(runtime->teleop_enabled.load());
+  EXPECT_TRUE(runtime->stopRequested());
+  publishTarget(0.32);
+  EXPECT_FALSE(enable(true)->success);
+  stopAck(); sample.speeds.values[MotionSpeeds::ArmJoint]=0.1; pump(80ms);
+  EXPECT_FALSE(enable(false)->success);
+  sample.speeds.values.fill(0); sample.state=MotionStatus::IDLE; pump(20ms);
+  EXPECT_TRUE(enable(false)->success);
+  EXPECT_FALSE(enable(true)->success); // pre-stop target cannot re-arm
+}
+TEST_F(TeleopMotionTest, ActivationCannotReuseOldStream) {
+  publishTarget(); ASSERT_TRUE(enable(true)->success);
+  runtime->activate(); refresh();
+  EXPECT_FALSE(runtime->teleop_enabled.load());
+  EXPECT_FALSE(enable(true)->success);
 }

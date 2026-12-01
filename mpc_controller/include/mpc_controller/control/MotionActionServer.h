@@ -3,6 +3,7 @@
 
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <std_srvs/srv/set_bool.hpp>
 #include <zephyr_msgs/action/execute_cartesian_motion.hpp>
 #include <mpc_controller/control/MotionRuntime.h>
 #include <mpc_controller/control/TcpReferenceManager.h>
@@ -22,6 +23,8 @@ private:
                                  std::shared_ptr<const Action::Goal>);
   void accepted(std::shared_ptr<Handle>);
   void tick();
+  void teleopTarget(const geometry_msgs::msg::PoseStamped&);
+  void teleopEnable(bool enable, std_srvs::srv::SetBool::Response&);
   void stop(uint16_t reason, const std::string& message);
   void finish(bool success, const MotionSample& sample);
   geometry_msgs::msg::PoseStamped actual(const MotionSample&) const;
@@ -34,6 +37,13 @@ private:
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr stop_service_;
   rclcpp::Publisher<MotionStatus>::SharedPtr status_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr teleop_sub_;
+  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr teleop_service_;
+  geometry_msgs::msg::PoseStamped teleop_target_;
+  int64_t teleop_target_received_{0}, teleop_target_stamp_{0};
+  uint64_t teleop_epoch_{0};
+  bool teleop_disable_pending_{false};
+  double teleop_max_age_{0.1}, teleop_start_translation_{0.01}, teleop_start_rotation_{0.05};
   std::array<double, MotionSpeeds::Count> settle_limits_{0.005, 0.03, 0.03, 0.01, 0.03};
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr settling_parameters_callback_;
   std::shared_ptr<Handle> handle_;

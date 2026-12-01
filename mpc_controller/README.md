@@ -571,8 +571,8 @@ Ranger 配置拒绝大于 `0.698 rad` 的转向上限及小于 `0.001` 的命令
 这些约束不建模转向速率、轮胎侧滑或 CAN 换模式延迟；真实 Ranger 的停稳、
 模式应答和换舵保护仍由底盘控制器负责，Swerve mock 成功不替代它们的实机验收。
 
-末段诊断可在 **mock** 初始化时显式设置 `control_diagnostics_enabled: true`
-（默认 false；没有 `mock_debug_enabled` 时拒绝开启）。`~/control_sample`
+末段诊断可在初始化时显式设置 `control_diagnostics_enabled: true`（默认关闭，支持真机，
+无需开启 `mock_debug_enabled`）。`~/control_sample`
 使用 `std_msgs/msg/Float64MultiArray`，预分配、非阻塞交接给发布线程；不在控制线程写文件，
 不保证每个周期都能发布。数据依次为：
 
@@ -585,7 +585,9 @@ Ranger 配置拒绝大于 `0.698 rad` 的转向上限及小于 `0.001` 的命令
 command 的前三个数是投影/死区后的底盘**请求速度**、随后六个数是关节位置参考，
 可选最后一项是限速后的夹爪闭合度命令。不要把最后一项当作 rad 或 N·m。
 请求速度不是底盘应答，仍要和 `/cmd_vel`、里程计及关节实测对照。
-该诊断不参与控制、到位判据或故障处理；策略无效/保持分支不发布新控制采样。
+固定机械臂遥操时 n=6；`nominal_state` 是输出限制前的 MPC 位置，input 是限幅后实际下发的
+关节速度，command 是实际下发的位置。该诊断不参与控制、到位判据或故障处理；
+策略无效/保持分支不发布新控制采样。预测可视化和 CSV 记录仍只允许 mock。
 
 单周期速度转换消除了绝对 rollout 参考在重规划时的跳变，但没有将底盘死区加入动力学模型。
 它不保证所有 TCP-only 目标都能停稳：不约束底盘/姿态的冗余分配仍可能在死区附近启停。
@@ -996,3 +998,59 @@ source install/setup.bash
 MPC↔JTC 交接与 TCP-only 保持测试。开度 0 / 0.5 / 1 的手指和 TCP FK
 与独立的 URDF 数学展开一致（变换矩阵元素误差 < 2e-15）。
 这些是关闭碰撞的 GenericSystem 结果，非真机精度或接触验收。
+
+## Optional teleop stream
+
+`teleop.enabled: true` selects an arm-only streaming instance at startup. It
+requires a fixed-base model, no optimized gripper, and explicit
+`teleop.max_velocity` / `teleop.max_acceleration` arrays (one value per arm joint).
+The final output limiter enforces these command bounds and rejects joint-position
+violations or a command/feedback error above `teleop.max_tracking_error` (0.15 rad).
+Emergency holds override acceleration limits; there is no jerk guarantee.
+Only this streaming branch tracks the sampled nominal joint **positions**, with
+velocity, acceleration and braking bounds. `teleop.reference_response_time`
+(default 0.01 s, initialization-only) smooths policy handoffs. The velocity sent
+to the downstream servo is the derivative of the position actually sent, not
+the unfiltered nominal policy velocity. Each solve still starts from measured
+feedback. This replaces independent integration of the optimized velocity,
+which oscillated on the real position servo despite passing instantaneous
+GenericSystem tests. Ordinary fixed-base and mobile MPC output paths retain
+their existing behavior; `teleop.enabled` defaults to `false`.
+
+The position adapter has regression coverage with a second-order position servo,
+velocity feedforward, delayed replans and 0–60 ms command delays. This simplified
+plant is not identified six-axis hardware dynamics. A passing test or ideal
+mock replay does not establish real-arm stability. TCP feedback and MPC
+observation publications use nonblocking realtime publisher handoffs so DDS
+backpressure does not block these publications on the controller thread.
+
+This instance accepts only `~/teleop_target` (`geometry_msgs/PoseStamped`). It
+commits the newest pose directly, without the ordinary stamped-goal interpolation.
+The frame must equal the controller reference frame; zero, stale, malformed and
+out-of-order stamps are rejected. The source must retain the Quest session,
+near-identity entry, reference continuity and Cartesian feedback checks.
+The legacy public target topics, finite Action goals and runtime motion-profile
+changes are unavailable in this configuration.
+
+`~/enable_teleop` (`std_srvs/SetBool`) gates the stream:
+
+- `true` succeeds only with a fresh current-activation policy/feedback and a fresh
+  target near the measured pose (defaults 10 mm / 0.05 rad). Prepare the source
+  session and start near-identity samples before calling it. A lifecycle `active`
+  state alone does not indicate readiness.
+- `false` closes the gate immediately and requests a hold. It returns false while
+  awaiting acknowledgement and measured standstill; retry until true before
+  handing the arm interfaces to JTC. An inactive instance succeeds only when its
+  lifecycle hold is confirmed, or when it has never been activated.
+- The control loop checks `teleop.command_timeout` (default 0.1 s) independently
+  of ROS callbacks. Expiry latches `TIMED_OUT`; ordinary new samples cannot resume
+  the old session. `~/stop` also closes the gate. Explicit lifecycle activation
+  clears the old stream and requires a new enable handshake.
+
+All `teleop.*` settings are initialization-only. This path still uses kinematic
+MPC; it does not add torque/force control or enable collision checking.
+
+MPC teleop cleanup remains valid after deactivation releases the arm interfaces:
+it clears internal output velocity without treating an absent command vector as
+a new measured pose. Activation still requires all configured joint feedback and
+command interfaces. An unconfirmed stop is not converted into a confirmed hold.

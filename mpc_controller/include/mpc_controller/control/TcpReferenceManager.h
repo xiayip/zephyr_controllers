@@ -51,6 +51,7 @@ public:
   void preSolverRun(ocs2::scalar_t init_time, ocs2::scalar_t final_time,
                     const ocs2::vector_t& initial_state) override;
   void setAcceptingTargets(bool accept);
+  bool acceptStreamingPose(const geometry_msgs::msg::PoseStamped& pose);
   void setCurrentObservation(const ocs2::SystemObservation &observation);
   /** Nonblocking request; caller retries while the mailbox is busy. */
   bool requestReset(const ocs2::vector_t &pose, double time, double gripper_position = 0.0);
@@ -90,7 +91,7 @@ private:
                  ocs2::vector_t &result) const;
   bool transformPath(const nav_msgs::msg::Path &path,
                      ocs2::vector_array_t &goals) const;
-  void acceptPose(const geometry_msgs::msg::PoseStamped &pose,
+  bool acceptPose(const geometry_msgs::msg::PoseStamped &pose,
                   bool interpolate);
   void acceptRelative(const geometry_msgs::msg::TwistStamped &delta);
   void acceptPath(const nav_msgs::msg::Path &path, bool continuous = false);

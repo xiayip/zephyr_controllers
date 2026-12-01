@@ -45,6 +45,7 @@ MotionProfileServer::MotionProfileServer(
 
 void MotionProfileServer::request(const SetProfile::Request& req, SetProfile::Response& res) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (runtime_->teleop_mode) { res.message = "Teleop profile is fixed for this activation"; return; }
   RuntimeProfileConfig next = requested_config_;
   ++next.revision;
   next.base_mode = req.profile.base_mode;

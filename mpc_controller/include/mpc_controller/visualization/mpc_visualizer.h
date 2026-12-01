@@ -23,6 +23,7 @@
 #include <ocs2_self_collision_visualization/GeometryInterfaceVisualization.h>
 #include <pinocchio/multibody/geometry.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <realtime_tools/realtime_publisher.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -135,7 +136,7 @@ private:
     mpc_visualizer_config config_;
 
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr trajectory_marker_publisher_;
-    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr tcp_end_effector_pose_publisher_;
+    std::shared_ptr<realtime_tools::RealtimePublisher<geometry_msgs::msg::PoseStamped>> tcp_end_effector_pose_publisher_;
 
     std::unique_ptr<GeometryInterfaceVisualization> geometry_visualization_;
     /** Guards geometry_visualization_ (viz-thread publishDistances / getLastMinDistance). */

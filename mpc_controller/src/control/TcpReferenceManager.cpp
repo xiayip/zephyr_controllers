@@ -160,6 +160,11 @@ void TcpReferenceManager::subscribe(
                        error.what());
         }
       });
+  // A teleop instance accepts only the session-gated private stream.
+  const bool teleop = node->has_parameter("teleop.enabled")
+      ? node->get_parameter("teleop.enabled").as_bool()
+      : node->declare_parameter("teleop.enabled", false);
+  if (teleop) return;
   pose_sub_ = node->create_subscription<geometry_msgs::msg::Pose>(
       "tcp_target", 1, [this](geometry_msgs::msg::Pose::ConstSharedPtr p) {
         geometry_msgs::msg::PoseStamped s;
@@ -221,19 +226,22 @@ bool TcpReferenceManager::transform(const geometry_msgs::msg::PoseStamped &p,
     return false;
   }
 }
-void TcpReferenceManager::acceptPose(const geometry_msgs::msg::PoseStamped &p,
+bool TcpReferenceManager::acceptStreamingPose(const geometry_msgs::msg::PoseStamped& pose) {
+  return acceptPose(pose, false);
+}
+bool TcpReferenceManager::acceptPose(const geometry_msgs::msg::PoseStamped &p,
                                      bool interpolate_target) {
   const auto session = target_session_.token();
   const auto generation = input_generation_.load();
   if (!session)
-    return;
+    return false;
   vector_t goal;
   if (!transform(p, goal))
-    return;
+    return false;
   std::lock_guard<std::mutex> lock(mutex_);
   if (!target_session_.accepts(session) || motion_owned_ || profile_change_pending_ ||
       generation != input_generation_.load())
-    return;
+    return false;
   twist_active_ = false;
   try {
     if (interpolate_target)
@@ -243,9 +251,11 @@ void TcpReferenceManager::acceptPose(const geometry_msgs::msg::PoseStamped &p,
       commitImmediate();
     }
     publish();
+    return true;
   } catch (const std::exception &e) {
     RCLCPP_WARN(node_->get_logger(), "TCP target rejected: %s", e.what());
   }
+  return false;
 }
 void TcpReferenceManager::acceptRelative(
     const geometry_msgs::msg::TwistStamped &delta) {

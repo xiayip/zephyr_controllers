@@ -47,7 +47,22 @@ struct MotionRuntime {
   // The non-RT profile coordinator gates output during reference/profile handoff.
   std::atomic_bool profile_output_allowed{false};
   std::atomic<uint64_t> activation_epoch{0}, stopped_epoch{0};
+  // Updated only after a valid teleop reference commit; checked on the control clock.
+  std::atomic_bool teleop_enabled{false};
+  std::atomic<int64_t> teleop_received_ns{0};
+  int64_t teleop_timeout_ns{100000000}; // initialization-only
+  bool teleop_mode{false}; // initialization-only
+  bool teleopExpired(int64_t now) const {
+    if (!teleop_enabled.load()) return false;
+    const auto received = teleop_received_ns.load();
+    // update() samples its clock before this atomic load. A callback can
+    // publish a newer receipt in between; that message is fresh, not expired.
+    // Both timestamps are internal steady-clock values, not remote stamps.
+    return received <= 0 || (now > received && now-received > teleop_timeout_ns);
+  }
   void activate() {
+    teleop_enabled.store(false);
+    teleop_received_ns.store(0);
     activation_epoch.fetch_add(1);
     active.store(true);
   }

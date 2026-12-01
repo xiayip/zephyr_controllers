@@ -51,8 +51,11 @@ using namespace ocs2;
         }
 
         // Create end effector pose publisher
-        tcp_end_effector_pose_publisher_ = node_->create_publisher<geometry_msgs::msg::PoseStamped>(
+        auto pose_publisher = node_->create_publisher<geometry_msgs::msg::PoseStamped>(
             "tcp_current_pose", 1);
+        tcp_end_effector_pose_publisher_ = std::make_shared<
+            realtime_tools::RealtimePublisher<geometry_msgs::msg::PoseStamped>>(pose_publisher);
+        tcp_end_effector_pose_publisher_->msg_.header.frame_id = config_.visualization_frame;
 
         // Create robot description publisher and publish URDF
         if (!config_.urdf_file.empty())
@@ -429,10 +432,10 @@ using namespace ocs2;
         {
             return;
         }
+        if (!tcp_end_effector_pose_publisher_->trylock()) return;
         last_pose_publish_time_ = time;
-        geometry_msgs::msg::PoseStamped msg;
-        fillPoseStamped(msg, time, config_.visualization_frame, pose);
-        tcp_end_effector_pose_publisher_->publish(msg);
+        fillPoseStamped(tcp_end_effector_pose_publisher_->msg_, time, config_.visualization_frame, pose);
+        tcp_end_effector_pose_publisher_->unlockAndPublish();
     }
 
     vector_t mpc_visualizer::computeRecordedEndEffectorPose(const vector_t& state) const
