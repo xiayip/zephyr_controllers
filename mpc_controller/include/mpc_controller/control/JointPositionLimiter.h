@@ -8,7 +8,7 @@
 namespace zephyr::mpc {
 // Final command limits, independent of OCS2's soft penalties. Emergency hold
 // overrides acceleration limits. No jerk guarantee is made.
-class TeleopJointLimits {
+class JointPositionLimiter {
 public:
   void configure(std::vector<double> velocity, std::vector<double> acceleration,
                  std::vector<double> lower, std::vector<double> upper, double tracking,
@@ -17,11 +17,11 @@ public:
     if (!n || acceleration.size() != n || lower.size() != n || upper.size() != n ||
         !std::isfinite(tracking) || tracking <= 0 ||
         !std::isfinite(response_time) || response_time < 0)
-      throw std::invalid_argument("teleop output limits");
+      throw std::invalid_argument("joint position output limits");
     for (size_t i=0; i<n; ++i)
       if (!std::isfinite(velocity[i]) || velocity[i]<=0 || !std::isfinite(acceleration[i]) ||
           acceleration[i]<=0 || !std::isfinite(lower[i]) || !std::isfinite(upper[i]) || lower[i]>=upper[i])
-        throw std::invalid_argument("teleop joint limit");
+        throw std::invalid_argument("joint position limit");
     vmax_=std::move(velocity); amax_=std::move(acceleration);
     lower_=std::move(lower); upper_=std::move(upper); tracking_=tracking;
     response_time_=response_time;
@@ -29,7 +29,7 @@ public:
     next_speed_.resize(n); next_position_.resize(n);
   }
   void reset(const std::vector<double>& measured) {
-    if (measured.size()!=position.size()) throw std::invalid_argument("teleop reset dimensions");
+    if (measured.size()!=position.size()) throw std::invalid_argument("joint position reset dimensions");
     position=measured; stop();
   }
   void stop() { std::fill(speed.begin(),speed.end(),0.0); }

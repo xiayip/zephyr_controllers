@@ -47,25 +47,29 @@ struct MotionRuntime {
   // The non-RT profile coordinator gates output during reference/profile handoff.
   std::atomic_bool profile_output_allowed{false};
   std::atomic<uint64_t> activation_epoch{0}, stopped_epoch{0};
-  // Updated only after a valid teleop reference commit; checked on the control clock.
-  std::atomic_bool teleop_enabled{false};
-  std::atomic<int64_t> teleop_received_ns{0};
-  int64_t teleop_timeout_ns{100000000}; // initialization-only
-  bool teleop_mode{false}; // initialization-only
-  bool teleopExpired(int64_t now) const {
-    if (!teleop_enabled.load()) return false;
-    const auto received = teleop_received_ns.load();
+  // Updated only after a valid stream reference commit; checked on the control clock.
+  std::atomic_bool stream_enabled{false};
+  std::atomic<int64_t> stream_received_ns{0};
+  int64_t stream_timeout_ns{100000000}; // initialization-only
+  bool stream_mode{false}; // initialization-only
+  bool streamExpired(int64_t now) const {
+    if (!stream_enabled.load()) return false;
+    const auto received = stream_received_ns.load();
     // update() samples its clock before this atomic load. A callback can
     // publish a newer receipt in between; that message is fresh, not expired.
     // Both timestamps are internal steady-clock values, not remote stamps.
-    return received <= 0 || (now > received && now-received > teleop_timeout_ns);
+    return received <= 0 || (now > received && now-received > stream_timeout_ns);
   }
   void activate() {
-    teleop_enabled.store(false);
-    teleop_received_ns.store(0);
+    stream_enabled.store(false);
+    stream_received_ns.store(0);
     activation_epoch.fetch_add(1);
     active.store(true);
   }
   bool stopRequested() const { return stop_request.load() != stop_release.load(); }
+  // Input ownership is independent of the selected joint output algorithm.
+  bool streamOutputAllowed() const {
+    return !stream_mode || (stream_enabled.load() && !stopRequested());
+  }
 };
 }  // namespace zephyr::mpc

@@ -1,9 +1,9 @@
 #include <gtest/gtest.h>
-#include <mpc_controller/control/TeleopJointLimits.h>
+#include <mpc_controller/control/JointPositionLimiter.h>
 #include <deque>
-using zephyr::mpc::TeleopJointLimits;
-TEST(TeleopJointLimits, TrackingFeedbackAndPeriodCannotBeBypassed) {
-  TeleopJointLimits limits; limits.configure({1.0},{2.0},{-2.0},{2.0},0.15); limits.reset({0.0});
+using zephyr::mpc::JointPositionLimiter;
+TEST(JointPositionLimiter, TrackingFeedbackAndPeriodCannotBeBypassed) {
+  JointPositionLimiter limits; limits.configure({1.0},{2.0},{-2.0},{2.0},0.15); limits.reset({0.0});
   EXPECT_FALSE(limits.stepPosition({0.3},{0.1},0.005));
   EXPECT_FALSE(limits.stepPosition({0.0},{0.1},0.1));
   EXPECT_FALSE(limits.stepPosition({NAN},{0.1},0.005));
@@ -11,8 +11,8 @@ TEST(TeleopJointLimits, TrackingFeedbackAndPeriodCannotBeBypassed) {
   EXPECT_FALSE(limits.stepPosition({0.0},{2.01},0.005));
   EXPECT_FALSE(limits.stepPosition({-2.01},{0.0},0.005));
 }
-TEST(TeleopJointLimits, ReferenceReversalsRespectBoundsAndConsistentVelocity) {
-  TeleopJointLimits limits; limits.configure({1.0},{2.0},{-2.0},{2.0},0.15); limits.reset({0.0});
+TEST(JointPositionLimiter, ReferenceReversalsRespectBoundsAndConsistentVelocity) {
+  JointPositionLimiter limits; limits.configure({1.0},{2.0},{-2.0},{2.0},0.15); limits.reset({0.0});
   for (int i=0;i<2400;++i) {
     const auto q=limits.position, v=limits.speed;
     const double dt=i%3==0 ? .008 : .004;
@@ -25,8 +25,8 @@ TEST(TeleopJointLimits, ReferenceReversalsRespectBoundsAndConsistentVelocity) {
   EXPECT_NEAR(limits.position[0],-2.0,1e-9);
   EXPECT_NEAR(limits.speed[0],0.0,1e-9);
 }
-TEST(TeleopJointLimits, FrozenFeedbackBlocksMotionAndRejectsAtomically) {
-  TeleopJointLimits limits; limits.configure({1.,1.},{2.,2.},{-2.,-2.},{2.,2.},.15); limits.reset({0.,0.});
+TEST(JointPositionLimiter, FrozenFeedbackBlocksMotionAndRejectsAtomically) {
+  JointPositionLimiter limits; limits.configure({1.,1.},{2.,2.},{-2.,-2.},{2.,2.},.15); limits.reset({0.,0.});
   bool blocked=false;
   for (int i=0;i<200;++i) {
     const auto previous=limits.position, speed=limits.speed;
@@ -42,8 +42,8 @@ TEST(TeleopJointLimits, FrozenFeedbackBlocksMotionAndRejectsAtomically) {
   EXPECT_EQ(limits.position,(std::vector<double>{0.,0.}));
   EXPECT_EQ(limits.speed,(std::vector<double>{0.,0.}));
 }
-TEST(TeleopJointLimits, FixedPolicyPositionSettlesWithoutAccumulatingVelocity) {
-  TeleopJointLimits limits; limits.configure({3.},{20.},{-2.},{2.},.15); limits.reset({0.});
+TEST(JointPositionLimiter, FixedPolicyPositionSettlesWithoutAccumulatingVelocity) {
+  JointPositionLimiter limits; limits.configure({3.},{20.},{-2.},{2.},.15); limits.reset({0.});
   for (int i=0;i<2000;++i) {
     const auto measured=limits.position;
     ASSERT_TRUE(limits.stepPosition(measured,{.02},.005));
@@ -57,11 +57,11 @@ TEST(TeleopJointLimits, FixedPolicyPositionSettlesWithoutAccumulatingVelocity) {
 // Exercise the actual adapter against a second-order position servo, velocity
 // feedforward and transport delay. This regression is not a six-axis dynamics
 // identification or hardware approval; an instantaneous mock misses this case.
-TEST(TeleopJointLimits, ReplanningRemainsStableWithServoDynamicsAndDelay) {
+TEST(JointPositionLimiter, ReplanningRemainsStableWithServoDynamicsAndDelay) {
   constexpr double dt=.005, target=.03;
   for (double gain : {10.,30.,60.}) for (int delay : {0,4,8,12}) {
     SCOPED_TRACE("gain="+std::to_string(gain)+" delay_ms="+std::to_string(delay*5));
-    TeleopJointLimits limits; limits.configure({3.},{20.},{-2.},{2.},.15); limits.reset({0.});
+    JointPositionLimiter limits; limits.configure({3.},{20.},{-2.},{2.},.15); limits.reset({0.});
     double q=0,v=0,policy_q=0,policy_time=0,pending_q=0,pending_time=0;
     int pending_ready=-1, next_solve=0, solve_count=0;
     std::deque<std::pair<double,double>> commands(delay,{0.,0.});
@@ -93,8 +93,8 @@ TEST(TeleopJointLimits, ReplanningRemainsStableWithServoDynamicsAndDelay) {
   }
 }
 
-TEST(TeleopJointLimits, CleanupAfterInterfaceReleaseStopsWithoutInventingHeldPosition) {
-  TeleopJointLimits limits;
+TEST(JointPositionLimiter, CleanupAfterInterfaceReleaseStopsWithoutInventingHeldPosition) {
+  JointPositionLimiter limits;
   limits.configure({1.},{2.},{-2.},{2.},.15);
   limits.reset({.1});
   ASSERT_TRUE(limits.stepPosition({.1},{.2},.005));

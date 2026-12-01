@@ -14,11 +14,15 @@ protected:
   using Handle = rclcpp_action::ClientGoalHandle<Action>;
   static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
   static void TearDownTestSuite() { rclcpp::shutdown(); }
-  virtual bool teleopMode() const { return false; }
+  virtual bool streamMode() const { return false; }
+  virtual std::string streamTopic() const { return "/motion_test/controller/pose_target"; }
+  virtual std::string streamService() const { return "/motion_test/controller/enable_stream"; }
   void SetUp() override {
     node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(
         "controller", "/motion_test", rclcpp::NodeOptions().use_global_arguments(false)
-            .parameter_overrides({rclcpp::Parameter("teleop.enabled", teleopMode())}));
+            .parameter_overrides({rclcpp::Parameter("reference_input.mode", streamMode() ? "pose_stream" : "standard"),
+                rclcpp::Parameter("stream.target_topic", streamTopic()),
+                rclcpp::Parameter("stream.enable_service", streamService())}));
     wrapped = std::make_shared<ocs2::ReferenceManager>();
     reference = std::make_shared<TcpReferenceManager>(wrapped, "base", "tcp", 9);
     reference->configureWholeBody(true,{"joint1","joint2","joint3","joint4","joint5","joint6"},
@@ -452,11 +456,11 @@ TEST_F(MotionActionTest, SettlingThresholdsCannotBeSilentlyChangedOnline) {
 }
 
 namespace {
-class TeleopMotionTest : public MotionActionTest {
+class StreamMotionTest : public MotionActionTest {
 protected:
-  bool teleopMode() const override { return true; }
+  bool streamMode() const override { return true; }
   std_srvs::srv::SetBool::Response::SharedPtr enable(bool value) {
-    auto c=node->create_client<std_srvs::srv::SetBool>("/motion_test/controller/enable_teleop");
+    auto c=node->create_client<std_srvs::srv::SetBool>(streamService());
     if (!c->wait_for_service(1s)) return {};
     auto request=std::make_shared<std_srvs::srv::SetBool::Request>(); request->data=value;
     auto f=c->async_send_request(request);
@@ -464,7 +468,7 @@ protected:
     return f.get();
   }
   void publishTarget(double z=0.3, double age=0) {
-    auto pub=node->create_publisher<geometry_msgs::msg::PoseStamped>("/motion_test/controller/teleop_target",1);
+    auto pub=node->create_publisher<geometry_msgs::msg::PoseStamped>(streamTopic(),1);
     pub->on_activate();
     pump(20ms);
     auto p=goal().target; p.pose.position.z=z;
@@ -473,18 +477,18 @@ protected:
   }
 };
 }
-TEST_F(TeleopMotionTest, RequiresFreshNearCurrentTargetAndPolicy) {
+TEST_F(StreamMotionTest, RequiresFreshNearCurrentTargetAndPolicy) {
   EXPECT_FALSE(enable(true)->success);
   publishTarget(0.5); EXPECT_FALSE(enable(true)->success);
   publishTarget(0.3,1.0); EXPECT_FALSE(enable(true)->success);
   publishTarget();
   EXPECT_TRUE(enable(true)->success);
-  EXPECT_TRUE(runtime->teleop_enabled.load());
-  EXPECT_GT(runtime->teleop_received_ns.load(),0);
+  EXPECT_TRUE(runtime->stream_enabled.load());
+  EXPECT_GT(runtime->stream_received_ns.load(),0);
   sample.state=MotionStatus::INITIALIZING; refresh();
   EXPECT_FALSE(enable(true)->success);
 }
-TEST_F(TeleopMotionTest, ContinuousStampedInputDoesNotGenerateFourSecondPath) {
+TEST_F(StreamMotionTest, ContinuousStampedInputDoesNotGenerateFourSecondPath) {
   publishTarget(); ASSERT_TRUE(enable(true)->success);
   publishTarget(0.31); commit();
   const auto& reference_target=wrapped->getTargetTrajectories();
@@ -492,10 +496,10 @@ TEST_F(TeleopMotionTest, ContinuousStampedInputDoesNotGenerateFourSecondPath) {
   EXPECT_NEAR(reference_target.stateTrajectory.back()[2],0.31,1e-9);
   EXPECT_FALSE(send(goal())); // no competing finite Action
 }
-TEST_F(TeleopMotionTest, DisableWaitsForHoldAndMeasuredStandstill) {
+TEST_F(StreamMotionTest, DisableWaitsForHoldAndMeasuredStandstill) {
   publishTarget(); ASSERT_TRUE(enable(true)->success);
   EXPECT_FALSE(enable(false)->success);
-  EXPECT_FALSE(runtime->teleop_enabled.load());
+  EXPECT_FALSE(runtime->stream_enabled.load());
   EXPECT_TRUE(runtime->stopRequested());
   publishTarget(0.32);
   EXPECT_FALSE(enable(true)->success);
@@ -505,9 +509,67 @@ TEST_F(TeleopMotionTest, DisableWaitsForHoldAndMeasuredStandstill) {
   EXPECT_TRUE(enable(false)->success);
   EXPECT_FALSE(enable(true)->success); // pre-stop target cannot re-arm
 }
-TEST_F(TeleopMotionTest, ActivationCannotReuseOldStream) {
+TEST_F(StreamMotionTest, ActivationCannotReuseOldStream) {
   publishTarget(); ASSERT_TRUE(enable(true)->success);
   runtime->activate(); refresh();
-  EXPECT_FALSE(runtime->teleop_enabled.load());
+  EXPECT_FALSE(runtime->stream_enabled.load());
   EXPECT_FALSE(enable(true)->success);
+}
+
+TEST_F(StreamMotionTest, PublicTargetsCannotCompeteWithTheExclusiveStream) {
+  publishTarget(); ASSERT_TRUE(enable(true)->success);
+  EXPECT_EQ(node->count_subscribers("/motion_test/tcp_target"), 0u);
+  EXPECT_EQ(node->count_subscribers("/motion_test/tcp_target/stamped"), 0u);
+  EXPECT_EQ(node->count_subscribers("/motion_test/target_path"), 0u);
+  EXPECT_EQ(node->count_subscribers("/motion_test/tcp_target/twist"), 0u);
+  EXPECT_FALSE(send(goal()));
+}
+
+TEST_F(StreamMotionTest, RejectedMessagesCannotRefreshTheControlLoopWatchdog) {
+  publishTarget(); ASSERT_TRUE(enable(true)->success);
+  auto pub = node->create_publisher<geometry_msgs::msg::PoseStamped>(streamTopic(), 1);
+  pub->on_activate(); pump(20ms);
+  auto p = goal().target; p.header.stamp = node->now();
+  pub->publish(p); pump(10ms);
+  const auto receipt = runtime->stream_received_ns.load();
+  ASSERT_GT(receipt, 0);
+  // Duplicate, wrong-frame, stale, zero and malformed targets cannot keep it alive.
+  pub->publish(p); pump(10ms);
+  EXPECT_EQ(runtime->stream_received_ns.load(), receipt);
+  p.header.frame_id = "wrong"; p.header.stamp = node->now();
+  pub->publish(p); pump(10ms);
+  EXPECT_EQ(runtime->stream_received_ns.load(), receipt);
+  p.header.frame_id = "base"; p.header.stamp = node->now() - rclcpp::Duration::from_seconds(1);
+  pub->publish(p); pump(10ms);
+  EXPECT_EQ(runtime->stream_received_ns.load(), receipt);
+  p.header.stamp = builtin_interfaces::msg::Time{};
+  pub->publish(p); pump(10ms);
+  EXPECT_EQ(runtime->stream_received_ns.load(), receipt);
+  p.header.stamp = node->now(); p.pose.position.x = std::numeric_limits<double>::quiet_NaN();
+  pub->publish(p); pump(10ms);
+  EXPECT_EQ(runtime->stream_received_ns.load(), receipt);
+}
+
+TEST_F(StreamMotionTest, DisableAfterDeactivationRequiresConfirmedLifecycleHold) {
+  publishTarget(); ASSERT_TRUE(enable(true)->success);
+  runtime->active = false;
+  EXPECT_FALSE(enable(false)->success);
+  runtime->stopped_epoch = runtime->activation_epoch.load();
+  EXPECT_TRUE(enable(false)->success);
+  EXPECT_FALSE(runtime->stream_enabled.load());
+}
+
+namespace {
+class ApplicationEndpointsTest : public StreamMotionTest {
+protected:
+  std::string streamTopic() const override { return "/application/target"; }
+  std::string streamService() const override { return "/application/enable"; }
+};
+}
+TEST_F(ApplicationEndpointsTest, AdapterEndpointsAreSelectedEntirelyByConfiguration) {
+  publishTarget(); ASSERT_TRUE(enable(true)->success);
+  publishTarget(0.31); commit();
+  ASSERT_EQ(wrapped->getTargetTrajectories().stateTrajectory.size(), 1u);
+  EXPECT_NEAR(wrapped->getTargetTrajectories().stateTrajectory.back()[2], 0.31, 1e-9);
+  EXPECT_EQ(node->count_subscribers("/motion_test/controller/pose_target"), 0u);
 }

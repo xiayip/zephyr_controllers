@@ -999,58 +999,92 @@ MPC↔JTC 交接与 TCP-only 保持测试。开度 0 / 0.5 / 1 的手指和 TCP 
 与独立的 URDF 数学展开一致（变换矩阵元素误差 < 2e-15）。
 这些是关闭碰撞的 GenericSystem 结果，非真机精度或接触验收。
 
-## Optional teleop stream
+## Configurable input ownership and joint output
 
-`teleop.enabled: true` selects an arm-only streaming instance at startup. It
-requires a fixed-base model, no optimized gripper, and explicit
-`teleop.max_velocity` / `teleop.max_acceleration` arrays (one value per arm joint).
-The final output limiter enforces these command bounds and rejects joint-position
-violations or a command/feedback error above `teleop.max_tracking_error` (0.15 rad).
-Emergency holds override acceleration limits; there is no jerk guarantee.
-Only this streaming branch tracks the sampled nominal joint **positions**, with
-velocity, acceleration and braking bounds. `teleop.reference_response_time`
-(default 0.01 s, initialization-only) smooths policy handoffs. The velocity sent
-to the downstream servo is the derivative of the position actually sent, not
-the unfiltered nominal policy velocity. Each solve still starts from measured
-feedback. This replaces independent integration of the optimized velocity,
-which oscillated on the real position servo despite passing instantaneous
-GenericSystem tests. Ordinary fixed-base and mobile MPC output paths retain
-their existing behavior; `teleop.enabled` defaults to `false`.
+MPC has no Quest/session protocol. `teleop_pose_adapter` retains session binding,
+coordinate conversion, near-identity entry, resampling and Cartesian feedback
+checks. Any source producing validated `PoseStamped` targets can use the same
+controller stream interface.
 
-The position adapter has regression coverage with a second-order position servo,
-velocity feedforward, delayed replans and 0–60 ms command delays. This simplified
-plant is not identified six-axis hardware dynamics. A passing test or ideal
-mock replay does not establish real-arm stability. TCP feedback and MPC
-observation publications use nonblocking realtime publisher handoffs so DDS
-backpressure does not block these publications on the controller thread.
+These initialization-only settings are independent:
 
-This instance accepts only `~/teleop_target` (`geometry_msgs/PoseStamped`). It
-commits the newest pose directly, without the ordinary stamped-goal interpolation.
-The frame must equal the controller reference frame; zero, stale, malformed and
-out-of-order stamps are rejected. The source must retain the Quest session,
-near-identity entry, reference continuity and Cartesian feedback checks.
-The legacy public target topics, finite Action goals and runtime motion-profile
-changes are unavailable in this configuration.
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `reference_input.mode` | `standard` | Existing public target topics and finite Actions. `pose_stream` selects one explicitly gated stamped-pose source and rejects competing public targets/Actions. |
+| `output_policy.mode` | `direct` | Existing fixed-base/mobile output behavior. `bounded_position` follows sampled nominal arm positions through hard joint command limits. |
+| `motion_profile.allow_updates` | `true` | Existing runtime motion-profile service. Set false to fix the profile for this instance. |
 
-`~/enable_teleop` (`std_srvs/SetBool`) gates the stream:
+The defaults preserve the existing whole-body/silhouette MPC interfaces,
+reference interpolation, gripper/base behavior and profile switching. Selecting a
+stream does not implicitly choose an output algorithm or freeze the profile.
+A running stream owns the reference: gate it and finish the stop before requesting
+a profile update, even when updates are allowed.
 
-- `true` succeeds only with a fresh current-activation policy/feedback and a fresh
-  target near the measured pose (defaults 10 mm / 0.05 rad). Prepare the source
-  session and start near-identity samples before calling it. A lifecycle `active`
-  state alone does not indicate readiness.
-- `false` closes the gate immediately and requests a hold. It returns false while
-  awaiting acknowledgement and measured standstill; retry until true before
-  handing the arm interfaces to JTC. An inactive instance succeeds only when its
-  lifecycle hold is confirmed, or when it has never been activated.
-- The control loop checks `teleop.command_timeout` (default 0.1 s) independently
-  of ROS callbacks. Expiry latches `TIMED_OUT`; ordinary new samples cannot resume
-  the old session. `~/stop` also closes the gate. Explicit lifecycle activation
-  clears the old stream and requires a new enable handshake.
+### Pose stream
 
-All `teleop.*` settings are initialization-only. This path still uses kinematic
-MPC; it does not add torque/force control or enable collision checking.
+`reference_input.mode: pose_stream` accepts `geometry_msgs/PoseStamped` on
+`stream.target_topic` (default `~/pose_target`) and exposes `std_srvs/SetBool` on
+`stream.enable_service` (default `~/enable_stream`). Endpoint names are configured
+by the application, with the same best-effort depth-one target QoS as before.
+The newest accepted pose is committed immediately, without the standard stamped
+pose interpolation. The frame must equal the controller reference frame; zero,
+stale, malformed and out-of-order stamps are rejected.
 
-MPC teleop cleanup remains valid after deactivation releases the arm interfaces:
-it clears internal output velocity without treating an absent command vector as
-a new measured pose. Activation still requires all configured joint feedback and
-command interfaces. An unconfirmed stop is not converted into a confirmed hold.
+- Enable succeeds only with a fresh current-activation policy/feedback and a fresh
+  target near the measured pose. `stream.start_translation` defaults to 0.01 m;
+  `stream.start_rotation` defaults to 0.05 rad. Source session checks remain external.
+- Disable closes the output gate immediately and requests a hold. It returns false
+  while awaiting control-loop acknowledgement and measured standstill; retry until
+  true before handing arm interfaces to another controller. An inactive instance
+  succeeds only after a confirmed lifecycle hold or if never activated.
+- `stream.command_timeout` defaults to 0.1 s and is checked in the control loop,
+  independently of ROS callbacks. Expiry latches `TIMED_OUT`; new samples do not
+  resume the previous stream. `~/stop` closes the gate. Lifecycle activation clears
+  the stream and requires a new handshake. `stream.max_message_age` defaults to 0.1 s.
+- Input gating applies to both output policies and to all owned arm/base/gripper
+  commands. A lifecycle `active` state alone is not readiness.
+
+### Bounded joint position output
+
+`output_policy.mode: bounded_position` currently requires a fixed-base arm-only
+model, without an optimized gripper. It can be used with either input mode.
+`output_policy.max_velocity` and `output_policy.max_acceleration` must contain
+one finite positive value per arm joint. The limiter enforces these command
+bounds and rejects joint-position violations or command/feedback error above
+`output_policy.max_tracking_error` (default 0.15 rad).
+
+`output_policy.reference_response_time` (default 0.01 s) smooths policy handoffs.
+Velocity sent downstream is the derivative of the position actually sent, after
+velocity, acceleration and braking limits. Each solve still starts from measured
+feedback. The limiter never independently integrates optimized velocity around
+the physical position servo. Emergency holds override acceleration limits; no
+jerk guarantee is made. Cleanup after interface release clears internal velocity
+without inventing a measured pose or confirming an unacknowledged stop.
+
+The output algorithm and regression plant are unchanged from the tested baseline:
+a second-order position servo, velocity feedforward, delayed replans and 0–60 ms
+command delays. This simplified plant is not identified six-axis hardware dynamics;
+passing it does not establish real-arm stability. TCP feedback and observation
+publications retain nonblocking realtime publisher handoffs.
+
+### Z2 application configuration and migration
+
+Z2 bringup loads `config/mpc_teleop.yaml` for `teleop_backend:=mpc`. It selects
+`pose_stream`, `bounded_position` and `motion_profile.allow_updates: false`, and
+supplies joint limits from the shared `config/teleop.yaml`. This external profile
+keeps the deployed `~/teleop_target` and `~/enable_teleop` endpoint names, so the
+pose adapter, behavior trees and mode manager keep their existing interfaces.
+Servo compatibility remains in the external adapter.
+
+The former `teleop.*` controller parameters now fail initialization with a migration
+message, rather than silently selecting an ungated default:
+
+| Former parameter | Replacement |
+| --- | --- |
+| `teleop.enabled: true` | Select the three independent settings as in the Z2 profile above. |
+| `teleop.command_timeout`, `max_message_age`, `start_translation`, `start_rotation` | Same suffix under `stream.*`. |
+| `teleop.max_velocity`, `max_acceleration`, `max_tracking_error`, `reference_response_time` | Same suffix under `output_policy.*`. |
+
+All settings in these four namespaces are frozen after initialization, including
+predeclared overrides. Reload the controller to change them. This remains kinematic
+MPC; configuration does not add torque/force control or enable collision checking.

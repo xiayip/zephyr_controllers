@@ -133,11 +133,11 @@ namespace zephyr::mpc
             auto scope = ctrl_comp_->rtScopeObs();
             valid = ctrl_comp_->updateObservation(time);
         }
-        if (motion_runtime_->teleop_enabled.load() &&
+        if (motion_runtime_->stream_enabled.load() &&
             (!std::isfinite(period.seconds()) || period.seconds() <= 0 || period.seconds() > 0.05))
             motion_fault_ = MotionStatus::POLICY_FAILED;
-        if (motion_runtime_->teleopExpired(motionSteadyNs())) {
-            motion_runtime_->teleop_enabled.store(false);
+        if (motion_runtime_->streamExpired(motionSteadyNs())) {
+            motion_runtime_->stream_enabled.store(false);
             motion_fault_ = MotionStatus::TIMED_OUT;
         }
         if (execution_->consumeFailure()) {
@@ -393,7 +393,7 @@ namespace zephyr::mpc
             initial_positions.push_back(*value);
         }
         ctrl_interfaces_.last_sent_joint_positions_ = std::move(initial_positions);
-        ctrl_comp_->resetTeleopOutput();
+        ctrl_comp_->resetOutputPolicy();
         if (gripper_.enabled()) {
             const auto position = ctrl_interfaces_.gripper_position_state ?
                 ctrl_interfaces_.gripper_position_state->get().get_optional() : std::nullopt;
@@ -439,7 +439,7 @@ namespace zephyr::mpc
                 RCLCPP_ERROR(get_node()->get_logger(),
                     "Lifecycle hold was not confirmed; pending motion ownership remains locked");
         }
-        motion_runtime_->teleop_enabled.store(false);
+        motion_runtime_->stream_enabled.store(false);
         motion_runtime_->active = false;
     }
     controller_interface::CallbackReturn mpc_controller::on_deactivate(const rclcpp_lifecycle::State&)

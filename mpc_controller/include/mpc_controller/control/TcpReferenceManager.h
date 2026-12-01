@@ -16,6 +16,7 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <mpc_controller/control/ControlSafety.h>
+#include <mpc_controller/control/ControllerConfiguration.h>
 #include <mpc_controller/control/WholeBodyReference.h>
 #include <mpc_controller/control/Gripper.h>
 #include <nav_msgs/msg/path.hpp>
@@ -37,6 +38,7 @@ public:
                       std::string base_frame, std::string tcp_frame,
                       size_t input_dim);
   void subscribe(const rclcpp_lifecycle::LifecycleNode::SharedPtr &node);
+  const ControllerConfiguration& configuration() const { return *configuration_; }
   /** Set once during controller initialization, before solver threads start. */
   void setRuntimeProfile(std::shared_ptr<RuntimeMotionProfile> profile);
   void configureWholeBody(bool mobile, std::vector<std::string> joints,
@@ -73,6 +75,7 @@ public:
   }
 
 private:
+  std::unique_ptr<ControllerConfiguration> configuration_;
   void
   updateReference(); // Executor timer only, never controller_manager::update.
   struct ResetRequest {

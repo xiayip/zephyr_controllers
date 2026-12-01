@@ -45,7 +45,12 @@ MotionProfileServer::MotionProfileServer(
 
 void MotionProfileServer::request(const SetProfile::Request& req, SetProfile::Response& res) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (runtime_->teleop_mode) { res.message = "Teleop profile is fixed for this activation"; return; }
+  if (!reference_->configuration().allow_profile_updates) {
+    res.message = "Runtime motion-profile updates are disabled by configuration"; return;
+  }
+  if (runtime_->stream_enabled.load()) {
+    res.message = "Disable the pose stream and confirm stop before changing profile"; return;
+  }
   RuntimeProfileConfig next = requested_config_;
   ++next.revision;
   next.base_mode = req.profile.base_mode;

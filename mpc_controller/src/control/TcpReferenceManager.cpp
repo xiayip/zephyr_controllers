@@ -109,6 +109,7 @@ void TcpReferenceManager::preSolverRun(scalar_t init_time, scalar_t final_time,
 void TcpReferenceManager::subscribe(
     const rclcpp_lifecycle::LifecycleNode::SharedPtr &node) {
   node_ = node;
+  configuration_ = std::make_unique<ControllerConfiguration>(node);
   const auto parameter = [&](const char *key, double fallback, bool allow_zero = false) {
     const double value = node->has_parameter(key)
                              ? node->get_parameter(key).as_double()
@@ -160,11 +161,8 @@ void TcpReferenceManager::subscribe(
                        error.what());
         }
       });
-  // A teleop instance accepts only the session-gated private stream.
-  const bool teleop = node->has_parameter("teleop.enabled")
-      ? node->get_parameter("teleop.enabled").as_bool()
-      : node->declare_parameter("teleop.enabled", false);
-  if (teleop) return;
+  // A streaming instance has one exclusive, explicitly gated source.
+  if (configuration_->streaming()) return;
   pose_sub_ = node->create_subscription<geometry_msgs::msg::Pose>(
       "tcp_target", 1, [this](geometry_msgs::msg::Pose::ConstSharedPtr p) {
         geometry_msgs::msg::PoseStamped s;

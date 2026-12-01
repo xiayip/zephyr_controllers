@@ -15,9 +15,11 @@ class MotionProfileServerTest : public testing::Test {
   using ProfileStatus = zephyr_msgs::msg::MotionProfileStatus;
   static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
   static void TearDownTestSuite() { rclcpp::shutdown(); }
+  virtual bool allowUpdates() const { return true; }
   void SetUp() override {
     node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(
-        "controller", "/profile_test", rclcpp::NodeOptions().use_global_arguments(false));
+        "controller", "/profile_test", rclcpp::NodeOptions().use_global_arguments(false)
+            .parameter_overrides({rclcpp::Parameter("motion_profile.allow_updates", allowUpdates())}));
     observer = std::make_shared<rclcpp::Node>("observer", "/profile_test",
         rclcpp::NodeOptions().use_global_arguments(false));
     wrapped = std::make_shared<ocs2::ReferenceManager>();
@@ -146,6 +148,29 @@ TEST_F(MotionProfileServerTest, AcceptanceWaitsForMatchingPolicyBeforeReleasingT
   EXPECT_EQ(latest_status.active_revision, 2U);
   EXPECT_DOUBLE_EQ(latest_status.active.tcp_cost_scale, 2.0);
   EXPECT_DOUBLE_EQ(latest_status.active.input_cost_scale, 3.0);
+  EXPECT_TRUE(reference->claimMotion());
+  reference->releaseMotion();
+}
+
+TEST_F(MotionProfileServerTest, ActiveStreamOwnsReferenceUntilGatedAndStopAcknowledged) {
+  runtime->stream_mode = true;
+  runtime->stream_enabled = true;
+  EXPECT_FALSE(request()->accepted);
+  runtime->stream_enabled = false;
+  runtime->stop_request = 1;
+  EXPECT_FALSE(request()->accepted);
+  runtime->stop_release = 1;
+  EXPECT_TRUE(request()->accepted);
+}
+
+class FixedProfileTest : public MotionProfileServerTest {
+protected:
+  bool allowUpdates() const override { return false; }
+};
+TEST_F(FixedProfileTest, ConfigurationCanFreezeProfilesWithoutChangingInputMode) {
+  EXPECT_FALSE(reference->configuration().streaming());
+  EXPECT_FALSE(request()->accepted);
+  EXPECT_EQ(profile->requestedRevision(), 1u);
   EXPECT_TRUE(reference->claimMotion());
   reference->releaseMotion();
 }

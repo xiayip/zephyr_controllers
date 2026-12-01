@@ -22,7 +22,7 @@
 #include <mpc_controller/visualization/mpc_visualizer.h>
 
 #include <mpc_controller/control/ControlSafety.h>
-#include <mpc_controller/control/TeleopJointLimits.h>
+#include <mpc_controller/control/JointPositionLimiter.h>
 #include <mpc_controller/control/TcpReferenceManager.h>
 #include <mpc_controller/control/MotionRuntime.h>
 #include <mpc_controller/control/RuntimeMotionProfile.h>
@@ -91,11 +91,11 @@ namespace zephyr::mpc {
         void setMpcPeriodSec(double period_sec);
         /** Hold joints at last commanded positions (used while waiting for initial policy). */
         bool holdLastSentPositions() const;
-        void resetTeleopOutput() { if (teleop_output_) teleop_limits_.reset(ctrl_interfaces_.last_sent_joint_positions_); }
-        bool teleop_output_{false};
+        void resetOutputPolicy() { if (bounded_position_output_) position_limiter_.reset(ctrl_interfaces_.last_sent_joint_positions_); }
+        bool bounded_position_output_{false};
         double control_period_sec_{0.0}; // written/read only by controller update
-        mutable TeleopJointLimits teleop_limits_;
-        std::vector<double> teleop_measured_, teleop_target_;
+        mutable JointPositionLimiter position_limiter_;
+        std::vector<double> limiter_measured_, limiter_target_;
         /** Lifecycle only, after update/solver output has stopped. Drains the base
          * publisher with a bounded wait and confirms the final zero publication. */
         bool holdForDeactivation() const;

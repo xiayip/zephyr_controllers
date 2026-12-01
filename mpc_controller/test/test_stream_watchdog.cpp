@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <gtest/gtest.h>
+#include <mpc_controller/control/MotionRuntime.h>
+using namespace zephyr::mpc;
+
+TEST(StreamOwnership, GateIsIndependentOfOutputPolicyAndLegacyIsUnchanged) {
+  MotionRuntime runtime;
+  EXPECT_TRUE(runtime.streamOutputAllowed());
+  runtime.stream_mode = true;
+  EXPECT_FALSE(runtime.streamOutputAllowed());
+  runtime.stream_enabled = true;
+  EXPECT_TRUE(runtime.streamOutputAllowed());
+  runtime.stop_request = 1;
+  EXPECT_FALSE(runtime.streamOutputAllowed());
+  runtime.stop_release = 1;
+  runtime.activate();
+  EXPECT_FALSE(runtime.streamOutputAllowed());
+}
+
+TEST(StreamWatchdog, ReceiptPublishedAfterClockSnapshotIsFresh) {
+  MotionRuntime runtime;
+  runtime.activate(); runtime.stream_enabled = true;
+  // Deterministic interleaving of update() taking its clock sample, then the
+  // subscription committing a fresh target before update() loads received_ns.
+  const int64_t control_now = 1000000000;
+  runtime.stream_received_ns = control_now + 1000;
+  EXPECT_FALSE(runtime.streamExpired(control_now));
+}
+
+TEST(StreamWatchdog, MissingAndActuallyExpiredInputStillStop) {
+  MotionRuntime runtime;
+  runtime.activate(); runtime.stream_enabled = true;
+  EXPECT_TRUE(runtime.streamExpired(1000000000));
+  runtime.stream_received_ns = 1000000000;
+  EXPECT_FALSE(runtime.streamExpired(1050000000));
+  EXPECT_FALSE(runtime.streamExpired(1100000000));
+  EXPECT_TRUE(runtime.streamExpired(1100000001));
+}
+
+TEST(StreamWatchdog, ActivationCannotReuseTheOldEnabledStream) {
+  MotionRuntime runtime;
+  runtime.activate(); runtime.stream_received_ns = 1000000000; runtime.stream_enabled = true;
+  runtime.activate();
+  EXPECT_FALSE(runtime.stream_enabled.load());
+  EXPECT_EQ(runtime.stream_received_ns.load(), 0);
+  EXPECT_FALSE(runtime.streamExpired(2000000000));
+}

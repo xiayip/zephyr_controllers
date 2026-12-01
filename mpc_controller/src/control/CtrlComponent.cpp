@@ -394,18 +394,18 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             model.lowerPositionLimit.tail(controlled_count), model.upperPositionLimit.tail(controlled_count));
         pose_reference_manager_->configureGripper(gripper_);
         pose_reference_manager_->subscribe(node_);
-        teleop_output_ = node_->get_parameter("teleop.enabled").as_bool();
-        if (teleop_output_) {
-            if (mobile_base_enabled_ || gripper_.enabled() || model.nq != static_cast<int>(joint_names_.size()))
-                throw std::invalid_argument("Teleop MPC requires a fixed-base arm-only model");
+        const auto& configuration = pose_reference_manager_->configuration();
+        bounded_position_output_ = configuration.boundedPosition();
+        configuration.validateModel(mobile_base_enabled_, gripper_.enabled(), model.nq, joint_names_.size());
+        if (configuration.streaming() && !motion_runtime_)
+            throw std::invalid_argument("pose_stream requires the controller runtime gate");
+        if (bounded_position_output_) {
             const auto lower = model.lowerPositionLimit, upper = model.upperPositionLimit;
-            teleop_limits_.configure(auto_declare("teleop.max_velocity", std::vector<double>{}),
-                auto_declare("teleop.max_acceleration", std::vector<double>{}),
+            position_limiter_.configure(configuration.max_velocity, configuration.max_acceleration,
                 std::vector<double>(lower.data(), lower.data()+lower.size()),
                 std::vector<double>(upper.data(), upper.data()+upper.size()),
-                auto_declare("teleop.max_tracking_error", 0.15),
-                auto_declare("teleop.reference_response_time", 0.01));
-            teleop_measured_.resize(joint_names_.size()); teleop_target_.resize(joint_names_.size());
+                configuration.max_tracking_error, configuration.reference_response_time);
+            limiter_measured_.resize(joint_names_.size()); limiter_target_.resize(joint_names_.size());
         }
         runtime_profile_ = std::make_shared<RuntimeMotionProfile>(RuntimeProfileConfig{}, base_kinematics);
         pose_reference_manager_->setRuntimeProfile(runtime_profile_);
@@ -502,12 +502,7 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         {
             const auto& name = param.get_name();
             const auto frozen = initialization_parameters_.find(name);
-            if (name.rfind("teleop.", 0) == 0 && node_->has_parameter(name) &&
-                param.get_parameter_value() != node_->get_parameter(name).get_parameter_value())
-            {
-                result.reason = name + " is initialization-only; reload the controller";
-            }
-            else if (frozen != initialization_parameters_.end() &&
+            if (frozen != initialization_parameters_.end() &&
                 param.get_parameter_value() != frozen->second)
             {
                 result.reason = name + " is initialization-only; change the launch/YAML configuration and reload the controller";
@@ -873,20 +868,20 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             holdLastSentPositions();
             return false;
         }
-        if (teleop_output_) {
-            // Evaluate policy readiness while gated, but never move the arm
-            // before the explicit stream handshake (even for soft-limit costs).
-            if (!motion_runtime_->teleop_enabled.load()) return holdLastSentPositions();
-            std::copy_n(measured_observation_.state.data(), joint_names_.size(), teleop_measured_.begin());
-            std::copy_n(future_state.data(), joint_names_.size(), teleop_target_.begin());
-            if (!teleop_limits_.stepPosition(teleop_measured_, teleop_target_, control_period_sec_)) {
-                RCLCPP_ERROR(node_->get_logger(), "Teleop joint tracking/position limit; holding");
+        // Readiness is evaluated while gated. Both output algorithms obey the
+        // same input ownership, including any chassis/gripper outputs.
+        if (motion_runtime_ && !motion_runtime_->streamOutputAllowed()) return holdLastSentPositions();
+        if (bounded_position_output_) {
+            std::copy_n(measured_observation_.state.data(), joint_names_.size(), limiter_measured_.begin());
+            std::copy_n(future_state.data(), joint_names_.size(), limiter_target_.begin());
+            if (!position_limiter_.stepPosition(limiter_measured_, limiter_target_, control_period_sec_)) {
+                RCLCPP_ERROR(node_->get_logger(), "Joint tracking/position limit; holding");
                 holdLastSentPositions();
                 return false;
             }
             for (size_t i=0; i<joint_names_.size(); ++i) {
-                arm_command[i] = teleop_limits_.position[i];
-                future_input[i] = teleop_limits_.speed[i];
+                arm_command[i] = position_limiter_.position[i];
+                future_input[i] = position_limiter_.speed[i];
             }
         }
         // Validate all commands before writing any base or arm output.
@@ -917,8 +912,7 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         }
         // Recheck immediately before writes: a profile request may have arrived
         // since updatePolicy() and torque validation.
-        if (!profileOutputReady() || (teleop_output_ &&
-                (!motion_runtime_->teleop_enabled.load() || motion_runtime_->stopRequested())))
+        if (!profileOutputReady() || (motion_runtime_ && !motion_runtime_->streamOutputAllowed()))
         {
             holdLastSentPositions();
             return true;
@@ -1028,11 +1022,11 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
 
     bool CtrlComponent::holdLastSentPositions() const
     {
-        const bool teleop_held = !teleop_output_ ||
-            teleop_limits_.hold(ctrl_interfaces_.last_sent_joint_positions_);
+        const bool limiter_held = !bounded_position_output_ ||
+            position_limiter_.hold(ctrl_interfaces_.last_sent_joint_positions_);
         const bool base_held = stopMobileBase();
         const bool joints_held = holdJointPositions();
-        return teleop_held && joints_held && base_held;
+        return limiter_held && joints_held && base_held;
     }
 
     bool CtrlComponent::holdForDeactivation() const
