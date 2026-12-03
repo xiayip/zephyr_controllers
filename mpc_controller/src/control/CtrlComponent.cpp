@@ -381,6 +381,9 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         auto_declare("movel_max_angular_velocity", 1.0);
         auto_declare("movel_max_angular_acceleration", 2.0);
         auto_declare("movel_max_angular_jerk", 4.0);
+        auto_declare("path_max_linear_velocity", 0.0);
+        auto_declare("path_max_downward_velocity", 0.0);
+        auto_declare("vertical_descent_arrival_depth", 0.0);
         auto_declare("movel_continuous_max_deviation", 0.0);
 
         pose_reference_manager_ = std::make_shared<TcpReferenceManager>(
@@ -472,6 +475,7 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
                  "movel_duration", "movel_sample_interval", "movel_max_linear_velocity",
                  "movel_max_linear_acceleration", "movel_max_linear_jerk",
                  "movel_max_angular_velocity", "movel_max_angular_acceleration", "movel_max_angular_jerk",
+                 "path_max_linear_velocity", "path_max_downward_velocity", "vertical_descent_arrival_depth",
                  "movel_continuous_max_deviation", "whole_body_max_joint_velocity",
                  "gripper.joint", "gripper.command_prefix", "gripper.max_rate",
                  "gripper.speed_limit", "gripper.effort_limit", "gripper.weight", "gripper.tolerance"})

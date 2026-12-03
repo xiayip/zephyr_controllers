@@ -69,7 +69,8 @@ public:
   bool startMotion(const zephyr_msgs::action::ExecuteCartesianMotion::Goal& goal,
                    const ocs2::vector_t& measured_pose,
                    geometry_msgs::msg::PoseStamped& target, double& end_time,
-                   std::string& error, const ocs2::vector_t& measured_state = ocs2::vector_t());
+                   std::string& error, const ocs2::vector_t& measured_state = ocs2::vector_t(),
+                   double* descent_arrival_depth = nullptr);
   bool consumeFailure() {
     return failed_.exchange(false, std::memory_order_acq_rel);
   }
@@ -101,7 +102,7 @@ private:
   void plan(const std::vector<ocs2::vector_t> &poses, double duration,
             const ocs2::vector_t* start = nullptr, double speed_scale = 1.0,
             bool continuous = false, const ocs2::vector_array_t& body_states = {},
-            const ocs2::vector_t& body_weights = ocs2::vector_t());
+            const ocs2::vector_t& body_weights = ocs2::vector_t(), bool finite_path = false);
   void commit(ocs2::TargetTrajectories target,
               std::shared_ptr<const WholeBodyTrajectory> body = nullptr);
   void prepareWholeBody(const zephyr_msgs::action::ExecuteCartesianMotion::Goal& goal,
@@ -142,6 +143,7 @@ private:
   double max_linear_acc_{1.0}, max_angular_acc_{2.0}, max_linear_jerk_{2.0},
       max_angular_jerk_{4.0};
   double continuous_max_deviation_{0.0};
+  double path_max_linear_{0.0}, path_max_downward_{0.0}, descent_arrival_depth_{0.0};
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr reference_path_pub_; // Mock-only diagnostics.
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr base_reference_path_pub_;

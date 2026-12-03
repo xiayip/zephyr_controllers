@@ -225,7 +225,8 @@ void MotionActionServer::accepted(std::shared_ptr<Handle> handle) {
   const auto pose = Eigen::Map<const Eigen::Matrix<double, 7, 1>>(sample.pose.data()).eval();
   if (!runtime_->active || sample.state != MotionStatus::IDLE || !fresh(sample) ||
       !reference_->startMotion(*handle_->get_goal(), pose, target_, end_time_, message_,
-          Eigen::Map<const Eigen::VectorXd>(sample.whole_body_state.data(), sample.whole_body_size))) {
+          Eigen::Map<const Eigen::VectorXd>(sample.whole_body_state.data(), sample.whole_body_size),
+          &descent_arrival_depth_)) {
     reason_ = MotionStatus::INVALID_GOAL;
     if (message_ == "Executing") message_ = "Controller stopped before goal acceptance";
     finish(false, sample);  // No motion reference was committed.
@@ -317,8 +318,13 @@ void MotionActionServer::tick() {
           .angularDistance(Eigen::Quaterniond(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z));
     }
     if (!stopping_) {
-      const bool at_target = sample.reference_time >= end_time_ &&
-          position_error_ <= g.position_tolerance && orientation_error_ <= g.orientation_tolerance &&
+      const auto& target = target_.pose.position;
+      const double dz = sample.pose[2] - target.z;
+      const bool position_reached = descent_arrival_depth_ > 0.0 ?
+          (std::hypot(sample.pose[0] - target.x, sample.pose[1] - target.y) <= g.position_tolerance &&
+           dz <= 0.0 && dz >= -descent_arrival_depth_) : position_error_ <= g.position_tolerance;
+      const bool at_target = sample.reference_time >= end_time_ && position_reached &&
+          orientation_error_ <= g.orientation_tolerance &&
           (g.base_position_weight == 0 || base_errors_[0] <= g.base_position_tolerance) &&
           (g.base_yaw_weight == 0 || base_errors_[1] <= g.base_yaw_tolerance);
       const bool gripper_arrived = reference_->gripperAtTarget(

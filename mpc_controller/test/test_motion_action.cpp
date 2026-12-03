@@ -14,6 +14,7 @@ protected:
   using Handle = rclcpp_action::ClientGoalHandle<Action>;
   static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
   static void TearDownTestSuite() { rclcpp::shutdown(); }
+  virtual bool descentProfile() const { return false; }
   virtual bool streamMode() const { return false; }
   virtual std::string streamTopic() const { return "/motion_test/controller/pose_target"; }
   virtual std::string streamService() const { return "/motion_test/controller/enable_stream"; }
@@ -21,11 +22,15 @@ protected:
     node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(
         "controller", "/motion_test", rclcpp::NodeOptions().use_global_arguments(false)
             .parameter_overrides({rclcpp::Parameter("reference_input.mode", streamMode() ? "pose_stream" : "standard"),
+                rclcpp::Parameter("path_max_linear_velocity", descentProfile() ? 0.15 : 0.0),
+                rclcpp::Parameter("path_max_downward_velocity", descentProfile() ? 0.0495 : 0.0),
+                rclcpp::Parameter("vertical_descent_arrival_depth", descentProfile() ? 0.015 : 0.0),
                 rclcpp::Parameter("stream.target_topic", streamTopic()),
                 rclcpp::Parameter("stream.enable_service", streamService())}));
     wrapped = std::make_shared<ocs2::ReferenceManager>();
-    reference = std::make_shared<TcpReferenceManager>(wrapped, "base", "tcp", 9);
-    reference->configureWholeBody(true,{"joint1","joint2","joint3","joint4","joint5","joint6"},
+    const int state_size = descentProfile() ? 6 : 9;
+    reference = std::make_shared<TcpReferenceManager>(wrapped, "base", "tcp", state_size);
+    reference->configureWholeBody(!descentProfile(),{"joint1","joint2","joint3","joint4","joint5","joint6"},
         ocs2::vector_t::Constant(6,-3), ocs2::vector_t::Constant(6,3));
     reference->subscribe(node);
     runtime = std::make_shared<MotionRuntime>();
@@ -33,7 +38,7 @@ protected:
     sample.valid = true; sample.state = MotionStatus::IDLE; sample.reference_time = 10;
     sample.speeds.valid = true; // Fixture explicitly supplies fresh measured standstill.
     sample.pose = {0.1, 0.2, 0.3, 0, 0, 0, 1};
-    sample.whole_body_size = 9;
+    sample.whole_body_size = state_size;
     executor.add_node(node->get_node_base_interface());
     ocs2::vector_t p = Eigen::Map<const Eigen::Matrix<double, 7, 1>>(sample.pose.data());
     ASSERT_TRUE(reference->requestReset(p, 10));
@@ -572,4 +577,76 @@ TEST_F(ApplicationEndpointsTest, AdapterEndpointsAreSelectedEntirelyByConfigurat
   ASSERT_EQ(wrapped->getTargetTrajectories().stateTrajectory.size(), 1u);
   EXPECT_NEAR(wrapped->getTargetTrajectories().stateTrajectory.back()[2], 0.31, 1e-9);
   EXPECT_EQ(node->count_subscribers("/motion_test/controller/pose_target"), 0u);
+}
+
+namespace {
+class VerticalDescentTest : public MotionActionTest {
+protected:
+  bool descentProfile() const override { return true; }
+  Action::Goal transfer() {
+    auto g = goal();
+    g.mode = Action::Goal::PATH;
+    g.speed_scale = 1.0;
+    g.position_tolerance = 0.006;
+    auto waypoint = g.target;
+    waypoint.pose.position.z = 0.375;
+    g.waypoints.push_back(waypoint);
+    waypoint.pose.position.x += 0.45;
+    g.waypoints.push_back(waypoint);
+    waypoint.pose.position.z = 0.31;
+    g.waypoints.push_back(waypoint);
+    return g;
+  }
+};
+}
+
+TEST_F(VerticalDescentTest, SinglePathTimesTransitAndDescentIndependently) {
+  auto g = transfer();
+  auto h = send(g); ASSERT_TRUE(h);
+  commit();
+  const auto& path = wrapped->getTargetTrajectories();
+  double max_horizontal = 0.0, max_downward = 0.0;
+  for (size_t i = 1; i < path.timeTrajectory.size(); ++i) {
+    const double dt = path.timeTrajectory[i] - path.timeTrajectory[i-1];
+    ASSERT_GT(dt, 0.0);
+    const auto velocity = (path.stateTrajectory[i] - path.stateTrajectory[i-1]) / dt;
+    max_horizontal = std::max(max_horizontal, velocity.head<2>().norm());
+    max_downward = std::max(max_downward, -velocity[2]);
+  }
+  EXPECT_NEAR(max_horizontal, 0.15, 0.0002);
+  EXPECT_NEAR(max_downward, 0.0495, 0.0002);
+}
+
+TEST_F(VerticalDescentTest, OnlySettledVerticalEndpointCanRelease) {
+  auto g = transfer();
+  auto h = send(g); ASSERT_TRUE(h);
+  auto result = client->async_get_result(h);
+  const auto& target = g.waypoints.back().pose.position;
+  sample.pose[0] = target.x;
+  sample.pose[2] = target.z - 0.011;
+  auto pending = [&] { pump(150ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready); };
+  pending();  // Even a measured point inside the window cannot finish early.
+  sample.reference_time = 100;
+  sample.pose[2] = target.z + 0.001; pending();
+  sample.pose[2] = target.z - 0.016; pending();
+  sample.pose[2] = target.z - 0.011;
+  sample.pose[0] = target.x + 0.007; pending();
+  sample.pose[0] = target.x + 0.003;
+  sample.speeds.values[MotionSpeeds::ArmJoint] = 0.04; pending();
+  sample.speeds.values[MotionSpeeds::ArmJoint] = 0;
+  ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
+  EXPECT_GT(result.get().result->position_error, g.position_tolerance);
+}
+
+TEST_F(VerticalDescentTest, ObliqueEndpointStillRequiresSphericalArrival) {
+  auto g = transfer();
+  g.waypoints.back().pose.position.x += 0.01;
+  auto h = send(g); ASSERT_TRUE(h);
+  auto result = client->async_get_result(h);
+  sample.reference_time = 100;
+  sample.pose[0] = g.waypoints.back().pose.position.x;
+  sample.pose[2] = g.waypoints.back().pose.position.z - 0.011;
+  pump(200ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready);
+  sample.pose[2] = g.waypoints.back().pose.position.z;
+  ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
 }

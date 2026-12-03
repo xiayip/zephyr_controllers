@@ -126,6 +126,9 @@ void TcpReferenceManager::subscribe(
   max_angular_acc_ = parameter("movel_max_angular_acceleration", 2.0);
   max_linear_jerk_ = parameter("movel_max_linear_jerk", 2.0);
   max_angular_jerk_ = parameter("movel_max_angular_jerk", 4.0);
+  path_max_linear_ = parameter("path_max_linear_velocity", 0.0, true);
+  path_max_downward_ = parameter("path_max_downward_velocity", 0.0, true);
+  descent_arrival_depth_ = parameter("vertical_descent_arrival_depth", 0.0, true);
   continuous_max_deviation_ = parameter("movel_continuous_max_deviation", 0.0, true);
   body_velocity_limits_ = vector_t::Constant(joints_.size() + (mobile_ ? 3 : 0),
       parameter("whole_body_max_joint_velocity", 0.2));
@@ -339,7 +342,8 @@ bool TcpReferenceManager::transformPath(const nav_msgs::msg::Path &path,
 void TcpReferenceManager::plan(const std::vector<vector_t> &goals,
                                double requested_duration, const vector_t* measured_start,
                                double speed_scale, bool continuous,
-                               const vector_array_t& body_states, const vector_t& body_weights) {
+                               const vector_array_t& body_states, const vector_t& body_weights,
+                               bool finite_path) {
   vector_t start = measured_start ? *measured_start : sample(time_);
   const auto finish = [&](scalar_array_t times, vector_array_t poses, scalar_array_t knots) {
     std::shared_ptr<WholeBodyTrajectory> body;
@@ -387,13 +391,17 @@ void TcpReferenceManager::plan(const std::vector<vector_t> &goals,
   scalar_array_t times{time_};
   scalar_array_t knots{time_};
   vector_array_t poses{start};
+  const double linear_velocity = finite_path && path_max_linear_ > 0.0 ? path_max_linear_ : max_linear_;
   double elapsed = 0.0;
   for (const auto &goal : goals) {
     const double distance = (goal.head<3>() - start.head<3>()).norm();
     const double angle = quaternion(start).angularDistance(quaternion(goal));
+    // The quintic has peak velocity 1.875 times its mean along every axis.
+    const double descent_time = finite_path && path_max_downward_ > 0.0 ?
+        1.875 * std::max(0.0, start[2] - goal[2]) / (path_max_downward_ * speed_scale) : 0.0;
     const double duration =
-        std::max({interval_, requested_duration / goals.size(),
-                  minimumDuration(distance, max_linear_ * speed_scale, max_linear_acc_ * speed_scale,
+        std::max({interval_, descent_time, requested_duration / goals.size(),
+                  minimumDuration(distance, linear_velocity * speed_scale, max_linear_acc_ * speed_scale,
                                   max_linear_jerk_ * speed_scale),
                   minimumDuration(angle, max_angular_ * speed_scale, max_angular_acc_ * speed_scale,
                                   max_angular_jerk_ * speed_scale)});
@@ -563,7 +571,8 @@ std::array<double, 2> TcpReferenceManager::wholeBodyErrors(const vector_t& state
 bool TcpReferenceManager::startMotion(
     const zephyr_msgs::action::ExecuteCartesianMotion::Goal& request,
     const vector_t& measured_pose, geometry_msgs::msg::PoseStamped& target,
-    double& end_time, std::string& error, const vector_t& measured_state) {
+    double& end_time, std::string& error, const vector_t& measured_state,
+    double* descent_arrival_depth) {
   using Goal = zephyr_msgs::action::ExecuteCartesianMotion::Goal;
   std::lock_guard<std::mutex> lock(mutex_);
   try {
@@ -603,7 +612,15 @@ bool TcpReferenceManager::startMotion(
     prepareWholeBody(request, measured_state, body_states, body_weights);
     time_ = observation_time_.load(std::memory_order_acquire);
     plan(goals, 0.0, &measured_pose, request.speed_scale, request.mode == Goal::CONTINUOUS_PATH,
-         body_states, body_weights);
+         body_states, body_weights, request.mode == Goal::PATH);
+    if (descent_arrival_depth) {
+      *descent_arrival_depth = 0.0;
+      if (request.mode == Goal::PATH && !mobile_ && body_states.empty() && goals.size() >= 2) {
+        const auto leg = (goals.back() - goals[goals.size() - 2]).eval();
+        if (leg.head<2>().norm() < 1e-6 && -leg[2] > descent_arrival_depth_)
+          *descent_arrival_depth = descent_arrival_depth_;
+      }
+    }
     end_time = times_.back();
     target.header.frame_id = base_frame_;
     target.header.stamp = node_->now();
