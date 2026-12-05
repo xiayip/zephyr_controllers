@@ -271,7 +271,8 @@ NormalizedGripperController::update_and_write_commands(
           std::numeric_limits<double>::quiet_NaN());
   const double current_velocity =
       velocity_state_interface_
-          ? velocity_state_interface_->get().get_optional().value_or(0.0)
+          ? velocity_state_interface_->get().get_optional().value_or(
+                std::numeric_limits<double>::quiet_NaN())
           : 0.0;
   const double current_effort =
       effort_state_interface_
@@ -307,11 +308,17 @@ NormalizedGripperController::update_and_write_commands(
     return controller_interface::return_type::ERROR;
   }
 
-  check_for_success(time, current_position, current_velocity);
+  // The hardware can retain its last position for TF while its configured
+  // measurements are unavailable. Never acknowledge a grip from that cache.
+  const bool feedback_valid = (!velocity_state_interface_ || std::isfinite(current_velocity)) &&
+                              (!effort_state_interface_ || std::isfinite(current_effort));
+  const double measured_position =
+      feedback_valid ? current_position : std::numeric_limits<double>::quiet_NaN();
+  check_for_success(time, measured_position, current_velocity);
   if (realtime_state_publisher_ && realtime_state_publisher_->trylock()) {
     auto &state = realtime_state_publisher_->msg_;
     state.header.stamp = time;
-    state.position[0] = current_position;
+    state.position[0] = measured_position;
     state.velocity[0] = current_velocity;
     state.effort[0] = current_effort;
     realtime_state_publisher_->unlockAndPublish();
@@ -469,7 +476,16 @@ void NormalizedGripperController::check_for_success(const rclcpp::Time &time,
   RealtimeGoalHandlePtr active;
   active_goal_.get(
       [&active](const RealtimeGoalHandlePtr &stored) { active = stored; });
-  if (!active || !std::isfinite(current_position)) {
+  if (!active) return;
+  if (!std::isfinite(current_position)) {
+    action_result_->state.header.stamp = time;
+    action_result_->state.position[0] = current_position;
+    action_result_->state.velocity[0] = current_velocity;
+    action_result_->state.effort[0] = std::numeric_limits<double>::quiet_NaN();
+    action_result_->reached_goal = false;
+    action_result_->stalled = false;
+    active->setAborted(action_result_);
+    active_goal_.set([](RealtimeGoalHandlePtr &stored) { stored.reset(); });
     return;
   }
 

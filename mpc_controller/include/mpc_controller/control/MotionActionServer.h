@@ -29,7 +29,8 @@ private:
   void finish(bool success, const MotionSample& sample);
   geometry_msgs::msg::PoseStamped actual(const MotionSample&) const;
   bool fresh(const MotionSample&) const;
-  bool stopped(const MotionSample&) const;
+  using SpeedLimits = std::array<double, MotionSpeeds::Count>;
+  bool belowSettleLimits(const MotionSample&, const SpeedLimits&) const;
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
   std::shared_ptr<TcpReferenceManager> reference_;
   std::shared_ptr<MotionRuntime> runtime_;
@@ -44,13 +45,14 @@ private:
   uint64_t stream_epoch_{0};
   bool stream_disable_pending_{false};
   double stream_max_age_{0.1}, stream_start_translation_{0.01}, stream_start_rotation_{0.05};
-  std::array<double, MotionSpeeds::Count> settle_limits_{0.005, 0.03, 0.03, 0.01, 0.03};
+  SpeedLimits settle_limits_{0.005, 0.03, 0.03, 0.01, 0.03};
+  SpeedLimits descent_settle_limits_{};
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr settling_parameters_callback_;
   std::shared_ptr<Handle> handle_;
   geometry_msgs::msg::PoseStamped target_;
   bool reserved_{false}, stopping_{false};
   double end_time_{0}, timeout_seconds_{0}, position_error_{0}, orientation_error_{0};
-  double descent_arrival_depth_{0.0};
+  double descent_arrival_depth_{0.0}, descent_arrival_height_{0.0};
   std::array<double, 2> base_errors_{};
   int64_t started_ns_{0}, settled_ns_{0}, stopped_ns_{0};
   uint64_t stop_token_{0}, activation_epoch_{0};

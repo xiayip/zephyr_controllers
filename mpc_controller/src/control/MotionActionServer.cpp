@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 
@@ -43,22 +44,34 @@ MotionActionServer::MotionActionServer(rclcpp_lifecycle::LifecycleNode::SharedPt
   const std::array<std::string, MotionSpeeds::Count> names{
       "settle_tcp_linear_velocity", "settle_tcp_angular_velocity", "settle_joint_velocity",
       "settle_base_linear_velocity", "settle_base_angular_velocity"};
-  for (size_t i = 0; i < names.size(); ++i) {
-    settle_limits_[i] = node_->has_parameter(names[i]) ? node_->get_parameter(names[i]).as_double() :
-        node_->declare_parameter(names[i], settle_limits_[i]);
-    if (!std::isfinite(settle_limits_[i]) || settle_limits_[i] <= 0)
-      throw std::invalid_argument(names[i] + " must be finite and positive");
-  }
+  std::map<std::string, double> configured;
+  const auto read_limit = [&](const std::string& name, double fallback, bool allow_zero = false) {
+    const double value = node_->has_parameter(name) ? node_->get_parameter(name).as_double() :
+        node_->declare_parameter(name, fallback);
+    if (!std::isfinite(value) || value < 0 || (!allow_zero && value == 0))
+      throw std::invalid_argument(name + (allow_zero ? " must be finite and nonnegative" : " must be finite and positive"));
+    configured.emplace(name, value);
+    return value;
+  };
+  for (size_t i = 0; i < names.size(); ++i)
+    settle_limits_[i] = read_limit(names[i], settle_limits_[i]);
+  descent_settle_limits_ = settle_limits_;
+  descent_settle_limits_[MotionSpeeds::TcpLinear] = read_limit(
+      "vertical_descent_settle_tcp_linear_velocity", settle_limits_[MotionSpeeds::TcpLinear]);
+  descent_settle_limits_[MotionSpeeds::ArmJoint] = read_limit(
+      "vertical_descent_settle_joint_velocity", settle_limits_[MotionSpeeds::ArmJoint]);
+  descent_arrival_height_ = read_limit("vertical_descent_arrival_height", 0.0, true);
   settling_parameters_callback_ = node_->add_on_set_parameters_callback(
-      [names, limits = settle_limits_](const std::vector<rclcpp::Parameter>& parameters) {
+      [configured](const std::vector<rclcpp::Parameter>& parameters) {
         rcl_interfaces::msg::SetParametersResult result; result.successful = true;
-        for (const auto& p : parameters)
-          for (size_t i = 0; i < names.size(); ++i)
-            if (p.get_name() == names[i] && (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE ||
-                                            p.as_double() != limits[i])) {
-              result.successful = false;
-              result.reason = names[i] + " is initialization-only; reload the controller";
-            }
+        for (const auto& p : parameters) {
+          const auto it = configured.find(p.get_name());
+          if (it != configured.end() && (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE ||
+                                         p.as_double() != it->second)) {
+            result.successful = false;
+            result.reason = p.get_name() + " is initialization-only; reload the controller";
+          }
+        }
         return result;
       });
   const auto& config = reference_->configuration();
@@ -126,7 +139,7 @@ void MotionActionServer::streamEnable(bool enable, std_srvs::srv::SetBool::Respo
     } else if (!stream_disable_pending_) {
       stream_disable_pending_ = true;
       stop(MotionStatus::CANCELED, "Pose stream disabled; confirming stop");
-    } else if (!stopping_ && !runtime_->stopRequested() && fresh(sample) && stopped(sample)) {
+    } else if (!stopping_ && !runtime_->stopRequested() && fresh(sample) && belowSettleLimits(sample, settle_limits_)) {
       response.success = true;
       stream_disable_pending_ = false;
     }
@@ -158,12 +171,12 @@ bool MotionActionServer::fresh(const MotionSample& sample) const {
   return sample.valid && sample.activation_epoch == runtime_->activation_epoch.load() &&
       sample.received_ns > 0 && age >= 0 && age <= 200000000;
 }
-bool MotionActionServer::stopped(const MotionSample& sample) const {
+bool MotionActionServer::belowSettleLimits(const MotionSample& sample, const SpeedLimits& limits) const {
   if (!sample.speeds.valid) return false;
   if (!std::isfinite(sample.gripper_speed) || sample.gripper_speed < 0 || sample.gripper_speed > 0.02) return false;
-  for (size_t i = 0; i < settle_limits_.size(); ++i)
+  for (size_t i = 0; i < limits.size(); ++i)
     if (!std::isfinite(sample.speeds.values[i]) || sample.speeds.values[i] < 0 ||
-        sample.speeds.values[i] > settle_limits_[i]) return false;
+        sample.speeds.values[i] > limits[i]) return false;
   return true;
 }
 geometry_msgs::msg::PoseStamped MotionActionServer::actual(const MotionSample& s) const {
@@ -322,14 +335,15 @@ void MotionActionServer::tick() {
       const double dz = sample.pose[2] - target.z;
       const bool position_reached = descent_arrival_depth_ > 0.0 ?
           (std::hypot(sample.pose[0] - target.x, sample.pose[1] - target.y) <= g.position_tolerance &&
-           dz <= 0.0 && dz >= -descent_arrival_depth_) : position_error_ <= g.position_tolerance;
+           dz <= descent_arrival_height_ && dz >= -descent_arrival_depth_) : position_error_ <= g.position_tolerance;
       const bool at_target = sample.reference_time >= end_time_ && position_reached &&
           orientation_error_ <= g.orientation_tolerance &&
           (g.base_position_weight == 0 || base_errors_[0] <= g.base_position_tolerance) &&
           (g.base_yaw_weight == 0 || base_errors_[1] <= g.base_yaw_tolerance);
       const bool gripper_arrived = reference_->gripperAtTarget(
           Eigen::Map<const Eigen::VectorXd>(sample.whole_body_state.data(), sample.whole_body_size), sample.gripper_speed);
-      const bool arrived = at_target && stopped(sample) && gripper_arrived;
+      const auto& arrival_limits = descent_arrival_depth_ > 0.0 ? descent_settle_limits_ : settle_limits_;
+      const bool arrived = at_target && belowSettleLimits(sample, arrival_limits) && gripper_arrived;
       if (!arrived) settled_ns_ = 0;
       else if (!settled_ns_) settled_ns_ = sample.received_ns;
       status.state = at_target ? MotionStatus::SETTLING : MotionStatus::EXECUTING;

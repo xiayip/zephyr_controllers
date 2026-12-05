@@ -15,6 +15,7 @@ protected:
   static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
   static void TearDownTestSuite() { rclcpp::shutdown(); }
   virtual bool descentProfile() const { return false; }
+  virtual double descentArrivalHeight() const { return 0.; }
   virtual bool streamMode() const { return false; }
   virtual std::string streamTopic() const { return "/motion_test/controller/pose_target"; }
   virtual std::string streamService() const { return "/motion_test/controller/enable_stream"; }
@@ -23,6 +24,9 @@ protected:
         "controller", "/motion_test", rclcpp::NodeOptions().use_global_arguments(false)
             .parameter_overrides({rclcpp::Parameter("reference_input.mode", streamMode() ? "pose_stream" : "standard"),
                 rclcpp::Parameter("path_max_linear_velocity", descentProfile() ? 0.15 : 0.0),
+                rclcpp::Parameter("vertical_descent_settle_tcp_linear_velocity", descentProfile() ? 0.008 : 0.005),
+                rclcpp::Parameter("vertical_descent_arrival_height", descentArrivalHeight()),
+                rclcpp::Parameter("vertical_descent_settle_joint_velocity", descentProfile() ? 0.10 : 0.03),
                 rclcpp::Parameter("path_max_downward_velocity", descentProfile() ? 0.0495 : 0.0),
                 rclcpp::Parameter("vertical_descent_arrival_depth", descentProfile() ? 0.015 : 0.0),
                 rclcpp::Parameter("stream.target_topic", streamTopic()),
@@ -632,10 +636,44 @@ TEST_F(VerticalDescentTest, OnlySettledVerticalEndpointCanRelease) {
   sample.pose[2] = target.z - 0.011;
   sample.pose[0] = target.x + 0.007; pending();
   sample.pose[0] = target.x + 0.003;
-  sample.speeds.values[MotionSpeeds::ArmJoint] = 0.04; pending();
-  sample.speeds.values[MotionSpeeds::ArmJoint] = 0;
+  sample.speeds.values[MotionSpeeds::ArmJoint] = 0.11; pending();
+  sample.speeds.values[MotionSpeeds::ArmJoint] = 0.09;
+  sample.speeds.values[MotionSpeeds::TcpLinear] = 0.009; pending();
+  sample.speeds.values[MotionSpeeds::TcpLinear] = 0.007;
   ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
   EXPECT_GT(result.get().result->position_error, g.position_tolerance);
+}
+
+class PlacementWindowTest : public VerticalDescentTest {
+protected:
+  double descentArrivalHeight() const override { return .015; }
+};
+
+TEST_F(PlacementWindowTest, BoundedCylinderAtReferenceEndIncludesMeasuredPositiveZError) {
+  auto g = transfer();
+  g.settle_time = .12;
+  g.position_tolerance = .015;
+  auto h = send(g); ASSERT_TRUE(h);
+  auto result = client->async_get_result(h);
+  const auto& target = g.waypoints.back().pose.position;
+  sample.pose[0] = target.x - .00268;
+  sample.pose[2] = target.z + .00256;
+  auto pending = [&] {
+    pump(180ms);
+    ASSERT_NE(result.wait_for(0ms), std::future_status::ready);
+  };
+  pending(); // The trajectory is still moving.
+  sample.reference_time = 100;
+  sample.pose[2] = target.z + .016; pending();
+  sample.pose[2] = target.z - .016; pending();
+  sample.pose[2] = target.z + .014;
+  sample.pose[0] = target.x - .016; pending();
+  sample.pose[0] = target.x - .014;
+  sample.speeds.values[MotionSpeeds::TcpLinear] = .009; pending();
+  sample.speeds.values[MotionSpeeds::TcpLinear] = .007;
+  pump(60ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready);
+  sample.pose[0] = target.x - .00268; sample.pose[2] = target.z + .00256;
+  ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
 }
 
 TEST_F(VerticalDescentTest, ObliqueEndpointStillRequiresSphericalArrival) {
@@ -648,5 +686,11 @@ TEST_F(VerticalDescentTest, ObliqueEndpointStillRequiresSphericalArrival) {
   sample.pose[2] = g.waypoints.back().pose.position.z - 0.011;
   pump(200ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready);
   sample.pose[2] = g.waypoints.back().pose.position.z;
+  sample.speeds.values[MotionSpeeds::ArmJoint] = 0.09;
+  pump(200ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready);
+  sample.speeds.values[MotionSpeeds::ArmJoint] = 0.0;
+  sample.speeds.values[MotionSpeeds::TcpLinear] = 0.007;
+  pump(200ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready);
+  sample.speeds.values[MotionSpeeds::TcpLinear] = 0.0;
   ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
 }

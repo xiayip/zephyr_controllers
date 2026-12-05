@@ -746,7 +746,7 @@ RViz 节点可配置以下参数（不改变机器人端配置）：
 有限分段 `PATH` 可单独配置 `path_max_linear_velocity` 和 `path_max_downward_velocity`。
 前者覆盖该模式的平移参考速度，后者限制参考坐标系负 Z 方向的速度分量，均随 `speed_scale` 缩放。
 默认值均为 0，此时使用原有平移限值。固定底座的纯 TCP 路径还可配置 `vertical_descent_arrival_depth`（米，默认 0）。
-当末段沿负 Z 竖直下降且行程大于该深度时，水平误差使用目标位置容差，高度必须位于目标高度及其下方指定深度之间。
+当末段沿负 Z 竖直下降且行程大于该深度时，水平误差使用目标位置容差。高度下界是目标高度减去 `vertical_descent_arrival_depth`，上界是目标高度加上 `vertical_descent_arrival_height`（米，默认 0）。
 该检查使用实测位姿，适用于已标定承托面的任务。姿态、低速、停稳时间和故障检查仍生效。反馈中的位置误差始终是三维距离。
 
 每个动作提供 `speed_scale`、位置/旋转容差、`settle_time` 和 `timeout`。
@@ -825,6 +825,8 @@ ros2 topic echo /mpc_controller/motion_status
 | `settle_tcp_linear_velocity` | `0.005` m/s | 实测 TCP 平移速度上限 |
 | `settle_tcp_angular_velocity` | `0.03` rad/s | 实测 TCP 角速度上限 |
 | `settle_joint_velocity` | `0.03` rad/s | 机械臂关节运动速度上限 |
+| `vertical_descent_settle_tcp_linear_velocity` | 同 `settle_tcp_linear_velocity` | 仅使用垂直下降到位窗口时的末端平移速度阈值（m/s） |
+| `vertical_descent_settle_joint_velocity` | 同 `settle_joint_velocity` | 仅使用垂直下降到位窗口时的关节速度阈值（rad/s） |
 | `settle_base_linear_velocity` | `0.01` m/s | 移动底盘平面速度上限 |
 | `settle_base_angular_velocity` | `0.03` rad/s | 移动底盘转向速度上限 |
 
