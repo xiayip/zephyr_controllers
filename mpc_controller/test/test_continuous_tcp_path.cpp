@@ -162,3 +162,67 @@ TEST(ContinuousTcpPath, ValidatesInputAndAllocationBudget) {
   EXPECT_THROW(makeContinuousTcpPath(line(), {}, 1e9), std::invalid_argument);
   EXPECT_THROW(makeContinuousTcpPath(std::vector<Eigen::VectorXd>(1002, pose(0)), {}), std::invalid_argument);
 }
+
+TEST(ContinuousTcpPath, DownwardCapBoundsCurvedDescentWithoutSlowingAnAscent) {
+  TcpPathLimits limits;
+  limits.sample_interval = .002;
+  const std::vector<Eigen::VectorXd> points{pose(0, 0, .1), pose(.1, 0, .2), pose(.2, 0, .02)};
+  const auto original = makeContinuousTcpPath(points, limits);
+  const auto ascent = makeContinuousTcpPath({points.front(), points[1]}, limits);
+  limits.downward_velocity = .01;
+  const auto bounded = makeContinuousTcpPath(points, limits);
+  EXPECT_GT(bounded.times.back(), original.times.back());
+  for (size_t i = 1; i < bounded.poses.size(); ++i)
+    EXPECT_LE((bounded.poses[i-1][2]-bounded.poses[i][2]) /
+              (bounded.times[i]-bounded.times[i-1]), .010001);
+  EXPECT_DOUBLE_EQ(makeContinuousTcpPath({points.front(), points[1]}, limits).times.back(), ascent.times.back());
+  for (double invalid : {-1., std::numeric_limits<double>::quiet_NaN()}) {
+    limits.downward_velocity = invalid;
+    EXPECT_THROW(makeContinuousTcpPath(points, limits), std::invalid_argument);
+  }
+}
+
+TEST(ContinuousTcpPath, LocalTimingKeepsPhysicalDerivativeLimitsAcrossEverySplineInterval) {
+  std::vector<Eigen::VectorXd> points;
+  for (int i = 0; i <= 40; ++i) {
+    const double t = i/40., s = t*t*(3-2*t);
+    points.push_back(pose(.42*s, 0., .02+.06*s+.32*t*(1-t), .3*s));
+  }
+  points.push_back(pose(.42, 0., .06, .3));
+  TcpPathLimits limits{.15,.5,.3,1.,5.,10.,.0005,.005,.0495};
+  const auto conservative = makeContinuousTcpPath(points, limits);
+  limits.local_time_bounds = true;
+  const auto path = makeContinuousTcpPath(points, limits);
+  EXPECT_LT(path.times.back(), .8*conservative.times.back());
+  Eigen::Vector4d previous_v = Eigen::Vector4d::Zero(), previous_a = previous_v;
+  double previous_vt = 0., previous_at = 0.;
+  // Ignore inserted waypoint timestamps in the derivative stencil; inspect the
+  // regular sampling grid so arbitrarily tiny intervals do not amplify roundoff.
+  std::vector<size_t> grid{0};
+  for (size_t i = 1; i+1 < path.times.size(); ++i)
+    if (path.times[i]-path.times[grid.back()] >= .000499) grid.push_back(i);
+  for (size_t k = 1; k < grid.size(); ++k) {
+    const auto i = grid[k], j = grid[k-1];
+    const double dt = path.times[i]-path.times[j], vt = (path.times[i]+path.times[j])*.5;
+    Eigen::Vector4d v;
+    v.head<3>() = (path.poses[i].head<3>()-path.poses[j].head<3>())/dt;
+    const auto yaw = [](const Eigen::VectorXd& p) { return 2*std::atan2(p[5],p[6]); };
+    v[3] = (yaw(path.poses[i])-yaw(path.poses[j]))/dt;
+    EXPECT_LE(v.head<3>().norm(), limits.linear_velocity*1.0001);
+    EXPECT_LE(-v[2], limits.downward_velocity*1.0001);
+    EXPECT_LE(std::abs(v[3]), limits.angular_velocity*1.0001);
+    if (k > 1) {
+      const Eigen::Vector4d a = (v-previous_v)/(vt-previous_vt);
+      const double at = (vt+previous_vt)*.5;
+      EXPECT_LE(a.head<3>().norm(), limits.linear_acceleration*1.001);
+      EXPECT_LE(std::abs(a[3]), limits.angular_acceleration*1.001);
+      if (k > 2) {
+        const Eigen::Vector4d jerk = (a-previous_a)/(at-previous_at);
+        EXPECT_LE(jerk.head<3>().norm(), limits.linear_jerk*1.01);
+        EXPECT_LE(std::abs(jerk[3]), limits.angular_jerk*1.01);
+      }
+      previous_a = a; previous_at = at;
+    }
+    previous_v = v; previous_vt = vt;
+  }
+}

@@ -47,6 +47,8 @@ SampledTcpPath makeContinuousTcpPath(const std::vector<Eigen::VectorXd>& poses,
     if (!std::isfinite(v) || v <= 0) throw std::invalid_argument("Invalid continuous path limit");
   if (!std::isfinite(l.max_deviation) || l.max_deviation < 0)
     throw std::invalid_argument("Continuous path max deviation must be finite and nonnegative");
+  if (!std::isfinite(l.downward_velocity) || l.downward_velocity < 0)
+    throw std::invalid_argument("Continuous downward velocity must be finite and nonnegative");
   if (!std::isfinite(minimum_duration) || minimum_duration < 0)
     throw std::invalid_argument("Invalid continuous path duration");
 
@@ -109,6 +111,25 @@ SampledTcpPath makeContinuousTcpPath(const std::vector<Eigen::VectorXd>& poses,
 
   std::vector<Bezier> segments;
   std::array<double, 3> linear{}, angular{};
+  double downward_derivative = 0.0;
+  // Chain-rule bounds for P(s(t/T)). Local extrema avoid applying the middle
+  // of the quintic (fastest progress) to geometry near its slow endpoints.
+  const auto durationBound = [&](const std::array<double, 3>& d, const std::array<double, 3>& r,
+                                 double down, double v, double a, double j) {
+    const auto timed = [&](const std::array<double, 3>& x) {
+      return std::array<double, 3>{v*x[0], v*v*x[1]+a*x[0],
+                                  v*v*v*x[2]+3*v*a*x[1]+j*x[0]};
+    };
+    const auto p = timed(d), w = timed(r);
+    // Bounds on the SO(3) exponential Jacobian and its derivatives.
+    const double angular_acc = w[1]+.5*w[0]*w[0];
+    const double angular_jerk = w[2]+1.5*w[0]*w[1]+std::pow(w[0],3)/3;
+    return std::max({p[0]/l.linear_velocity, w[0]/l.angular_velocity,
+        std::sqrt(p[1]/l.linear_acceleration), std::sqrt(angular_acc/l.angular_acceleration),
+        std::cbrt(p[2]/l.linear_jerk), std::cbrt(angular_jerk/l.angular_jerk),
+        l.downward_velocity > 0 ? v*down/l.downward_velocity : 0.});
+  };
+  double local_duration = 0.;
   for (size_t i = 0; i + 1 < n; ++i) {
     const Pose6 slope = (points[i + 1] - points[i]) / h[i];
     Bezier b{points[i], points[i] + h[i] / 3 * (slope - h[i] / 6 * (2 * second[i] + second[i + 1])),
@@ -123,30 +144,39 @@ SampledTcpPath makeContinuousTcpPath(const std::vector<Eigen::VectorXd>& poses,
         throw std::invalid_argument("Continuous path exceeds movel_continuous_max_deviation; add waypoints or use PATH");
     }
     segments.push_back(b);
+    std::array<double, 3> local_linear{}, local_angular{};
+    double local_down = 0.;
     // Derivative Bezier control hulls bound norms at ALL path parameters.
     for (size_t order = 0; order < 3; ++order) {
       for (size_t j = 0; j < 3 - order; ++j) {
         b[j] = (3 - order) * (b[j + 1] - b[j]) / h[i];
+        if (order == 0) downward_derivative = std::max(downward_derivative, -b[j][2]);
+        if (order == 0) local_down = std::max(local_down, -b[j][2]);
+        local_linear[order] = std::max(local_linear[order], b[j].head<3>().norm());
+        local_angular[order] = std::max(local_angular[order], b[j].tail<3>().norm());
         linear[order] = std::max(linear[order], b[j].head<3>().norm());
         angular[order] = std::max(angular[order], b[j].tail<3>().norm());
       }
     }
+    if (l.local_time_bounds) {
+      const double lo = i == 0 ? 0. : inverseSmooth(knots[i]);
+      const double hi = i+2 == n ? 1. : inverseSmooth(knots[i+1]);
+      double v = 0., a = 0., j = 0.;
+      // Endpoints plus every internal critical point of s', s'', and s'''.
+      for (double t : {lo, hi, .5, (3.-std::sqrt(3.))/6., (3.+std::sqrt(3.))/6.}) {
+        if (t < lo || t > hi) continue;
+        v = std::max(v, 30*t*t*(1-t)*(1-t));
+        a = std::max(a, std::abs(60*t*(1-t)*(1-2*t)));
+        j = std::max(j, std::abs(60-360*t+360*t*t));
+      }
+      local_duration = std::max(local_duration,
+          durationBound(local_linear, local_angular, local_down, v, a, j));
+    }
   }
-  // s = quintic(t/T), with max |s'|=1.875, |s''|<5.774, |s'''|=60 for T=1.
-  const auto timedBounds = [](const std::array<double, 3>& d) {
-    return std::array<double, 3>{1.875 * d[0], 1.875 * 1.875 * d[1] + 5.774 * d[0],
-        std::pow(1.875, 3) * d[2] + 3 * 1.875 * 5.774 * d[1] + 60 * d[0]};
-  };
-  const auto p = timedBounds(linear);
-  const auto r = timedBounds(angular);
-  // SO(3) exp Jacobian integral bounds: ||J||<=1, ||Jdot||<=|rdot|/2,
-  // ||Jddot||<=|rddot|/2+|rdot|^2/3. These also bound physical angular derivatives.
-  const double angular_acc = r[1] + 0.5 * r[0] * r[0];
-  const double angular_jerk = r[2] + 1.5 * r[0] * r[1] + std::pow(r[0], 3) / 3;
-  const double duration = std::max({l.sample_interval, minimum_duration,
-      p[0] / l.linear_velocity, r[0] / l.angular_velocity,
-      std::sqrt(p[1] / l.linear_acceleration), std::sqrt(angular_acc / l.angular_acceleration),
-      std::cbrt(p[2] / l.linear_jerk), std::cbrt(angular_jerk / l.angular_jerk)});
+  // Preserve the previous conservative timing unless explicitly enabled.
+  const double bound = l.local_time_bounds ? local_duration :
+      durationBound(linear, angular, downward_derivative, 1.875, 5.774, 60.);
+  const double duration = std::max({l.sample_interval, minimum_duration, bound});
   if (!std::isfinite(duration) || duration / l.sample_interval > sample_budget - n)
     throw std::invalid_argument("Continuous path exceeds sampling budget");
 

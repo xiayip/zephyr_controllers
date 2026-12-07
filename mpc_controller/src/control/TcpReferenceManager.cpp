@@ -130,6 +130,9 @@ void TcpReferenceManager::subscribe(
   path_max_downward_ = parameter("path_max_downward_velocity", 0.0, true);
   descent_arrival_depth_ = parameter("vertical_descent_arrival_depth", 0.0, true);
   continuous_max_deviation_ = parameter("movel_continuous_max_deviation", 0.0, true);
+  continuous_local_timing_ = node->has_parameter("movel_continuous_local_timing") ?
+      node->get_parameter("movel_continuous_local_timing").as_bool() :
+      node->declare_parameter("movel_continuous_local_timing", false);
   body_velocity_limits_ = vector_t::Constant(joints_.size() + (mobile_ ? 3 : 0),
       parameter("whole_body_max_joint_velocity", 0.2));
   if (gripper_.enabled()) body_velocity_limits_[gripper_index_] = gripper_.max_rate;
@@ -359,10 +362,12 @@ void TcpReferenceManager::plan(const std::vector<vector_t> &goals,
     times_ = std::move(times); poses_ = std::move(poses); target_ = poses_.back();
   };
   if (continuous) {
-    TcpPathLimits limits{max_linear_ * speed_scale, max_angular_ * speed_scale,
+    const double linear_velocity = finite_path && path_max_linear_ > 0.0 ? path_max_linear_ : max_linear_;
+    TcpPathLimits limits{linear_velocity * speed_scale, max_angular_ * speed_scale,
         max_linear_acc_ * speed_scale, max_angular_acc_ * speed_scale,
         max_linear_jerk_ * speed_scale, max_angular_jerk_ * speed_scale,
-        interval_, continuous_max_deviation_};
+        interval_, continuous_max_deviation_, finite_path ? path_max_downward_ * speed_scale : 0.0,
+        continuous_local_timing_};
     std::vector<vector_t> points{start};
     points.insert(points.end(), goals.begin(), goals.end());
     std::vector<double> steps;
@@ -611,11 +616,12 @@ bool TcpReferenceManager::startMotion(
     vector_t body_weights;
     prepareWholeBody(request, measured_state, body_states, body_weights);
     time_ = observation_time_.load(std::memory_order_acquire);
+    const bool finite_path = request.mode == Goal::PATH || request.mode == Goal::CONTINUOUS_PATH;
     plan(goals, 0.0, &measured_pose, request.speed_scale, request.mode == Goal::CONTINUOUS_PATH,
-         body_states, body_weights, request.mode == Goal::PATH);
+         body_states, body_weights, finite_path);
     if (descent_arrival_depth) {
       *descent_arrival_depth = 0.0;
-      if (request.mode == Goal::PATH && !mobile_ && body_states.empty() && goals.size() >= 2) {
+      if (finite_path && !mobile_ && body_states.empty() && goals.size() >= 2) {
         const auto leg = (goals.back() - goals[goals.size() - 2]).eval();
         if (leg.head<2>().norm() < 1e-6 && -leg[2] > descent_arrival_depth_)
           *descent_arrival_depth = descent_arrival_depth_;

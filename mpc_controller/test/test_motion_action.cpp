@@ -649,6 +649,31 @@ protected:
   double descentArrivalHeight() const override { return .015; }
 };
 
+TEST_F(PlacementWindowTest, ContinuousTransferRetainsDownwardCapAndPlacementWindow) {
+  auto g = transfer(); g.mode = Action::Goal::CONTINUOUS_PATH;
+  // A smooth downward path ending in a vertical approach.
+  g.waypoints.clear();
+  auto p = g.target;
+  p.pose.position.z = .30; p.pose.position.x += .04; g.waypoints.push_back(p);
+  p.pose.position.z = .28; p.pose.position.x += .04; g.waypoints.push_back(p);
+  p.pose.position.z = .26; g.waypoints.push_back(p);
+  g.position_tolerance = .015; g.settle_time = .12;
+  auto h = send(g); ASSERT_TRUE(h);
+  auto result = client->async_get_result(h);
+  commit(); const auto& path = wrapped->getTargetTrajectories();
+  for (size_t i = 1; i < path.timeTrajectory.size(); ++i) {
+    const auto v = (path.stateTrajectory[i]-path.stateTrajectory[i-1]) /
+                  (path.timeTrajectory[i]-path.timeTrajectory[i-1]);
+    EXPECT_LE(v.head<3>().norm(), .15001); EXPECT_LE(-v[2], .04951);
+  }
+  sample.pose[0] = p.pose.position.x-.014; sample.pose[2] = p.pose.position.z+.014;
+  sample.speeds.values[MotionSpeeds::TcpLinear] = .007;
+  sample.speeds.values[MotionSpeeds::ArmJoint] = .09;
+  pump(180ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready);
+  sample.reference_time = 100.;
+  ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
+}
+
 TEST_F(PlacementWindowTest, BoundedCylinderAtReferenceEndIncludesMeasuredPositiveZError) {
   auto g = transfer();
   g.settle_time = .12;

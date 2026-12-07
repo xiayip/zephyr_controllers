@@ -10,6 +10,8 @@ struct TcpPathLimits {
   double linear_acceleration{1.0}, angular_acceleration{2.0};
   double linear_jerk{2.0}, angular_jerk{4.0};
   double sample_interval{0.04}, max_deviation{0.0}; // 0 disables the optional chord-deviation bound.
+  double downward_velocity{0.0}; // Optional reference-frame -Z speed cap; 0 disables it.
+  bool local_time_bounds{false}; // Bound the quintic time law on each spline interval.
 };
 struct SampledTcpPath {
   std::vector<double> times;  // Relative to the start, including every waypoint.

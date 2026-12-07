@@ -269,6 +269,9 @@ Action 的客户端（包括 BT/RViz）。
 - 解析曲线采用保守导数上界确定总时长，默认 `movel_sample_interval=0.04 s` 采样，
   并额外保留每个原始途经点。OCS2 上游仍对离散位置线性插值、姿态 SLERP；
   因此不能将解析曲线的 C2 连续性或 jerk 上界视为实际关节输出的严格保证。
+- `movel_continuous_local_timing` 默认 `false`，保留原有时间参数化。
+  启用后在各样条区间分别求五次时间律的解析导数界限，避免将末端高曲率与中段
+  最大速度组合成过于保守的总时长；速度、加速度、jerk 上限不变。此参数只在初始化读取。
 - 有限 Action 从实测 TCP 起点建立参考，有接收/到位/取消反馈；topic 从当前参考起点
   替换整条路径，无到位确认，也不保证移动中反复替换的速度连续性。不要用该 topic
   冒充已经实现了滚动参考拼接。需要取消时使用 Action cancel 或 `~/stop`。
@@ -743,7 +746,7 @@ RViz 节点可配置以下参数（不改变机器人端配置）：
 - `PATH`（2）：`waypoints` 指定位姿序列（1～1000 个）；逐段插值，不继承点的时间作为轨迹时序。
 - `CONTINUOUS_PATH`（3）：平滑穿过中间位姿，仅最终目标要求停稳，限制见“连续通过参考帧”。
 
-有限分段 `PATH` 可单独配置 `path_max_linear_velocity` 和 `path_max_downward_velocity`。
+有限 `PATH` 和 `CONTINUOUS_PATH` 可单独配置 `path_max_linear_velocity` 和 `path_max_downward_velocity`。
 前者覆盖该模式的平移参考速度，后者限制参考坐标系负 Z 方向的速度分量，均随 `speed_scale` 缩放。
 默认值均为 0，此时使用原有平移限值。固定底座的纯 TCP 路径还可配置 `vertical_descent_arrival_depth`（米，默认 0）。
 当末段沿负 Z 竖直下降且行程大于该深度时，水平误差使用目标位置容差。高度下界是目标高度减去 `vertical_descent_arrival_depth`，上界是目标高度加上 `vertical_descent_arrival_height`（米，默认 0）。

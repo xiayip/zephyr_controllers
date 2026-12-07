@@ -143,6 +143,7 @@ private:
   double max_linear_acc_{1.0}, max_angular_acc_{2.0}, max_linear_jerk_{2.0},
       max_angular_jerk_{4.0};
   double continuous_max_deviation_{0.0};
+  bool continuous_local_timing_{false};
   double path_max_linear_{0.0}, path_max_downward_{0.0}, descent_arrival_depth_{0.0};
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr reference_path_pub_; // Mock-only diagnostics.
