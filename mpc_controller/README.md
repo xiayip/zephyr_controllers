@@ -746,14 +746,26 @@ RViz 节点可配置以下参数（不改变机器人端配置）：
 - `PATH`（2）：`waypoints` 指定位姿序列（1～1000 个）；逐段插值，不继承点的时间作为轨迹时序。
 - `CONTINUOUS_PATH`（3）：平滑穿过中间位姿，仅最终目标要求停稳，限制见“连续通过参考帧”。
 
-有限 `PATH` 和 `CONTINUOUS_PATH` 可单独配置 `path_max_linear_velocity` 和 `path_max_downward_velocity`。
-前者覆盖该模式的平移参考速度，后者限制参考坐标系负 Z 方向的速度分量，均随 `speed_scale` 缩放。
-默认值均为 0，此时使用原有平移限值。固定底座的纯 TCP 路径还可配置 `vertical_descent_arrival_depth`（米，默认 0）。
-当末段沿负 Z 竖直下降且行程大于该深度时，水平误差使用目标位置容差。高度下界是目标高度减去 `vertical_descent_arrival_depth`，上界是目标高度加上 `vertical_descent_arrival_height`（米，默认 0）。
-该检查使用实测位姿，适用于已标定承托面的任务。姿态、低速、停稳时间和故障检查仍生效。反馈中的位置误差始终是三维距离。
+- `TIMED_PATH`（4）：上层已采样的 TCP 剪影。`waypoints` 与 `time_from_start` 一一对应，
+  包含 t=0 的实测起点，时间严格递增、总长不超过 3600 秒，2～10000 个采样。
+  MPC 按指定时序插值跟踪，不重新生成曲线、不缩放速度；`speed_scale` 必须为 1。
+  全路径使用相同 TF 坐标系和查询时间，转换只取一次刚体变换。起点与当前实测 TCP
+  相差超过 5 mm 或 0.03 rad 时拒绝，不自动补一段未指定的接近动作。
+  当前只支持 TCP 参考，不接受 `whole_body_references`；原有全身接口仍使用 POSE / CONTINUOUS_PATH。
+
+抓放等任务的速度、方向限速和到位窗口由上层负责。控制器不推断下降或放置阶段。
+`arrival_axis` 为零时沿用球形位置容差；设为控制器参考坐标系下的单位向量时，
+使用径向半径 `position_tolerance` 和轴向区间
+`[-axial_tolerance_negative, +axial_tolerance_positive]`。`arrival_speed_limits`
+允许本次请求指定五种实测速度阈值，零项沿用初始化默认值；不会影响下一次动作或停止确认。
+这些是通用完成条件，不替代输出限幅、反馈有效性或硬件故障处理。
+
+旧的 `path_max_*`、`vertical_descent_*` 参数已移除。上层可使用独立的
+`cartesian_reference` 库生成带时间的曲线，方向速度限制由调用方定义。
+接口新增字段后须重新构建 `zephyr_msgs` 及其客户端，不保证旧二进制客户端兼容。
 
 每个动作提供 `speed_scale`、位置/旋转容差、`settle_time` 和 `timeout`。
-`speed_scale` 是配置参考速度、加速度、jerk 上限的比例，不改变底层关节硬限位，
+对前四种模式，`speed_scale` 是配置参考速度、加速度、jerk 上限的比例，不改变底层关节硬限位，
 也不保证实测 TCP 速度严格等于参考速度。有限动作不沿用 `movel_duration` 的最短总时长，
 而是根据当前反馈、路径距离与参考限值计算时长。`.info` 和模型参数仍在初始化时读取。
 
@@ -818,7 +830,7 @@ ros2 topic echo /mpc_controller/motion_status
 
 ### 有限运动的停稳判定
 
-以上四种有限 Action 共用此判据，不新增控制 FSM 或 enable 开关。TCP 到达但底盘、
+以上五种有限 Action 共用此判据，不新增控制 FSM 或 enable 开关。TCP 到达但底盘、
 关节仍在运动时不会提前返回成功。仅在最终参考结束后检查，中间参考点不因此减速。
 `SETTLING` 表示几何误差已经达标、正在等待速度及持续时间；速度未达标或无效会清零
 持续时间计数，并在 `motion_status.message` 中给出速度和有效标志。
@@ -828,8 +840,6 @@ ros2 topic echo /mpc_controller/motion_status
 | `settle_tcp_linear_velocity` | `0.005` m/s | 实测 TCP 平移速度上限 |
 | `settle_tcp_angular_velocity` | `0.03` rad/s | 实测 TCP 角速度上限 |
 | `settle_joint_velocity` | `0.03` rad/s | 机械臂关节运动速度上限 |
-| `vertical_descent_settle_tcp_linear_velocity` | 同 `settle_tcp_linear_velocity` | 仅使用垂直下降到位窗口时的末端平移速度阈值（m/s） |
-| `vertical_descent_settle_joint_velocity` | 同 `settle_joint_velocity` | 仅使用垂直下降到位窗口时的关节速度阈值（rad/s） |
 | `settle_base_linear_velocity` | `0.01` m/s | 移动底盘平面速度上限 |
 | `settle_base_angular_velocity` | `0.03` rad/s | 移动底盘转向速度上限 |
 

@@ -4,6 +4,7 @@
 #include <ocs2_oc/synchronized_module/ReferenceManager.h>
 #include <limits>
 #include <thread>
+#include <tf2_ros/static_transform_broadcaster.h>
 
 using namespace zephyr::mpc;
 using namespace std::chrono_literals;
@@ -14,8 +15,7 @@ protected:
   using Handle = rclcpp_action::ClientGoalHandle<Action>;
   static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
   static void TearDownTestSuite() { rclcpp::shutdown(); }
-  virtual bool descentProfile() const { return false; }
-  virtual double descentArrivalHeight() const { return 0.; }
+  virtual bool fixedBase() const { return false; }
   virtual bool streamMode() const { return false; }
   virtual std::string streamTopic() const { return "/motion_test/controller/pose_target"; }
   virtual std::string streamService() const { return "/motion_test/controller/enable_stream"; }
@@ -23,18 +23,12 @@ protected:
     node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(
         "controller", "/motion_test", rclcpp::NodeOptions().use_global_arguments(false)
             .parameter_overrides({rclcpp::Parameter("reference_input.mode", streamMode() ? "pose_stream" : "standard"),
-                rclcpp::Parameter("path_max_linear_velocity", descentProfile() ? 0.15 : 0.0),
-                rclcpp::Parameter("vertical_descent_settle_tcp_linear_velocity", descentProfile() ? 0.008 : 0.005),
-                rclcpp::Parameter("vertical_descent_arrival_height", descentArrivalHeight()),
-                rclcpp::Parameter("vertical_descent_settle_joint_velocity", descentProfile() ? 0.10 : 0.03),
-                rclcpp::Parameter("path_max_downward_velocity", descentProfile() ? 0.0495 : 0.0),
-                rclcpp::Parameter("vertical_descent_arrival_depth", descentProfile() ? 0.015 : 0.0),
                 rclcpp::Parameter("stream.target_topic", streamTopic()),
                 rclcpp::Parameter("stream.enable_service", streamService())}));
     wrapped = std::make_shared<ocs2::ReferenceManager>();
-    const int state_size = descentProfile() ? 6 : 9;
+    const int state_size = fixedBase() ? 6 : 9;
     reference = std::make_shared<TcpReferenceManager>(wrapped, "base", "tcp", state_size);
-    reference->configureWholeBody(!descentProfile(),{"joint1","joint2","joint3","joint4","joint5","joint6"},
+    reference->configureWholeBody(!fixedBase(),{"joint1","joint2","joint3","joint4","joint5","joint6"},
         ocs2::vector_t::Constant(6,-3), ocs2::vector_t::Constant(6,3));
     reference->subscribe(node);
     runtime = std::make_shared<MotionRuntime>();
@@ -584,14 +578,16 @@ TEST_F(ApplicationEndpointsTest, AdapterEndpointsAreSelectedEntirelyByConfigurat
 }
 
 namespace {
-class VerticalDescentTest : public MotionActionTest {
+class CylindricalArrivalTest : public MotionActionTest {
 protected:
-  bool descentProfile() const override { return true; }
+  bool fixedBase() const override { return true; }
   Action::Goal transfer() {
     auto g = goal();
     g.mode = Action::Goal::PATH;
     g.speed_scale = 1.0;
     g.position_tolerance = 0.006;
+    g.arrival_axis.z = 1.; g.axial_tolerance_negative = .015;
+    g.arrival_speed_limits[0] = .008; g.arrival_speed_limits[2] = .10;
     auto waypoint = g.target;
     waypoint.pose.position.z = 0.375;
     g.waypoints.push_back(waypoint);
@@ -604,24 +600,7 @@ protected:
 };
 }
 
-TEST_F(VerticalDescentTest, SinglePathTimesTransitAndDescentIndependently) {
-  auto g = transfer();
-  auto h = send(g); ASSERT_TRUE(h);
-  commit();
-  const auto& path = wrapped->getTargetTrajectories();
-  double max_horizontal = 0.0, max_downward = 0.0;
-  for (size_t i = 1; i < path.timeTrajectory.size(); ++i) {
-    const double dt = path.timeTrajectory[i] - path.timeTrajectory[i-1];
-    ASSERT_GT(dt, 0.0);
-    const auto velocity = (path.stateTrajectory[i] - path.stateTrajectory[i-1]) / dt;
-    max_horizontal = std::max(max_horizontal, velocity.head<2>().norm());
-    max_downward = std::max(max_downward, -velocity[2]);
-  }
-  EXPECT_NEAR(max_horizontal, 0.15, 0.0002);
-  EXPECT_NEAR(max_downward, 0.0495, 0.0002);
-}
-
-TEST_F(VerticalDescentTest, OnlySettledVerticalEndpointCanRelease) {
+TEST_F(CylindricalArrivalTest, OnlySettledVerticalEndpointCanRelease) {
   auto g = transfer();
   auto h = send(g); ASSERT_TRUE(h);
   auto result = client->async_get_result(h);
@@ -644,12 +623,14 @@ TEST_F(VerticalDescentTest, OnlySettledVerticalEndpointCanRelease) {
   EXPECT_GT(result.get().result->position_error, g.position_tolerance);
 }
 
-class PlacementWindowTest : public VerticalDescentTest {
+class SymmetricArrivalTest : public CylindricalArrivalTest {
 protected:
-  double descentArrivalHeight() const override { return .015; }
+  Action::Goal transfer() {
+    auto g = CylindricalArrivalTest::transfer(); g.axial_tolerance_positive = .015; return g;
+  }
 };
 
-TEST_F(PlacementWindowTest, ContinuousTransferRetainsDownwardCapAndPlacementWindow) {
+TEST_F(SymmetricArrivalTest, ContinuousReferenceUsesCallerArrivalWindow) {
   auto g = transfer(); g.mode = Action::Goal::CONTINUOUS_PATH;
   // A smooth downward path ending in a vertical approach.
   g.waypoints.clear();
@@ -660,12 +641,7 @@ TEST_F(PlacementWindowTest, ContinuousTransferRetainsDownwardCapAndPlacementWind
   g.position_tolerance = .015; g.settle_time = .12;
   auto h = send(g); ASSERT_TRUE(h);
   auto result = client->async_get_result(h);
-  commit(); const auto& path = wrapped->getTargetTrajectories();
-  for (size_t i = 1; i < path.timeTrajectory.size(); ++i) {
-    const auto v = (path.stateTrajectory[i]-path.stateTrajectory[i-1]) /
-                  (path.timeTrajectory[i]-path.timeTrajectory[i-1]);
-    EXPECT_LE(v.head<3>().norm(), .15001); EXPECT_LE(-v[2], .04951);
-  }
+  commit();
   sample.pose[0] = p.pose.position.x-.014; sample.pose[2] = p.pose.position.z+.014;
   sample.speeds.values[MotionSpeeds::TcpLinear] = .007;
   sample.speeds.values[MotionSpeeds::ArmJoint] = .09;
@@ -674,7 +650,7 @@ TEST_F(PlacementWindowTest, ContinuousTransferRetainsDownwardCapAndPlacementWind
   ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
 }
 
-TEST_F(PlacementWindowTest, BoundedCylinderAtReferenceEndIncludesMeasuredPositiveZError) {
+TEST_F(SymmetricArrivalTest, BoundedCylinderAtReferenceEndIncludesMeasuredPositiveZError) {
   auto g = transfer();
   g.settle_time = .12;
   g.position_tolerance = .015;
@@ -701,9 +677,10 @@ TEST_F(PlacementWindowTest, BoundedCylinderAtReferenceEndIncludesMeasuredPositiv
   ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
 }
 
-TEST_F(VerticalDescentTest, ObliqueEndpointStillRequiresSphericalArrival) {
+TEST_F(CylindricalArrivalTest, DefaultCriteriaRemainSphericalIndependentOfPathGeometry) {
   auto g = transfer();
   g.waypoints.back().pose.position.x += 0.01;
+  g.arrival_axis = geometry_msgs::msg::Vector3{}; g.axial_tolerance_negative = 0.; g.arrival_speed_limits.fill(0.);
   auto h = send(g); ASSERT_TRUE(h);
   auto result = client->async_get_result(h);
   sample.reference_time = 100;
@@ -718,4 +695,110 @@ TEST_F(VerticalDescentTest, ObliqueEndpointStillRequiresSphericalArrival) {
   pump(200ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready);
   sample.speeds.values[MotionSpeeds::TcpLinear] = 0.0;
   ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
+}
+
+namespace {
+class TimedReferenceTest : public MotionActionTest {
+protected:
+  Action::Goal timed() {
+    auto g = goal(); g.mode = Action::Goal::TIMED_PATH;
+    auto start = g.target; start.pose.position.z = .3;
+    g.waypoints = {start, g.target}; g.time_from_start = {0., .37};
+    return g;
+  }
+};
+}
+TEST_F(TimedReferenceTest, PreservesCallerSamplesAndTimesWithoutRetiming) {
+  auto g = timed();
+  auto middle = g.waypoints.front(); middle.pose.position.z = .306;
+  g.waypoints.insert(g.waypoints.begin()+1, middle); g.time_from_start = {0., .11, .37};
+  auto h = send(g); ASSERT_TRUE(h); commit();
+  const auto& trajectory = wrapped->getTargetTrajectories();
+  ASSERT_EQ(trajectory.timeTrajectory.size(), 3u);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_DOUBLE_EQ(trajectory.timeTrajectory[i], 10.+g.time_from_start[i]);
+    EXPECT_DOUBLE_EQ(trajectory.stateTrajectory[i][2], g.waypoints[i].pose.position.z);
+  }
+  auto result = client->async_get_result(h);
+  sample.pose[2] = .31; sample.reference_time = 10.36;
+  pump(180ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready);
+  sample.reference_time = 10.37;
+  ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
+}
+TEST_F(TimedReferenceTest, RejectsInvalidTimesFramesAndAmbiguousScalingBeforeOwnership) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (const auto& times : std::vector<std::vector<double>>{{}, {0.}, {.1,.2}, {0.,0.},
+        {0.,-1.}, {0.,nan}, {0.,3600.1}}) {
+    auto g = timed(); g.time_from_start = times; EXPECT_FALSE(send(g));
+  }
+  auto g = timed(); g.speed_scale = .5; EXPECT_FALSE(send(g));
+  g = timed(); g.waypoints.back().header.frame_id = "other"; EXPECT_FALSE(send(g));
+  g = timed(); g.waypoints.back().header.stamp.sec = 1; EXPECT_FALSE(send(g));
+  g = timed(); g.mode = Action::Goal::PATH; EXPECT_FALSE(send(g));
+  ASSERT_TRUE(send(timed())); // Rejected requests did not retain ownership.
+}
+TEST_F(TimedReferenceTest, RejectsStartJumpWithoutCommittingReference) {
+  auto g = timed(); g.waypoints.front().pose.position.x += .02;
+  auto h = send(g); ASSERT_TRUE(h);
+  auto result = client->async_get_result(h); ASSERT_TRUE(wait(result));
+  EXPECT_FALSE(result.get().result->success);
+  EXPECT_EQ(result.get().result->reason, MotionStatus::INVALID_GOAL);
+  commit(); EXPECT_EQ(wrapped->getTargetTrajectories().timeTrajectory.size(), 1u);
+}
+TEST_F(TimedReferenceTest, CancelStillRequiresRealTimeHoldAcknowledgement) {
+  auto h = send(timed()); ASSERT_TRUE(h);
+  auto result = client->async_get_result(h);
+  auto cancel = client->async_cancel_goal(h); ASSERT_TRUE(wait(cancel));
+  pump(150ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready);
+  stopAck(); ASSERT_TRUE(wait(result));
+  EXPECT_EQ(result.get().result->reason, MotionStatus::CANCELED);
+}
+TEST_F(TimedReferenceTest, DeadlineStillRequiresRealTimeHoldAcknowledgement) {
+  auto g = timed(); g.timeout = .25;
+  auto h = send(g); ASSERT_TRUE(h);
+  auto result = client->async_get_result(h);
+  pump(300ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready);
+  stopAck(); ASSERT_TRUE(wait(result));
+  EXPECT_EQ(result.get().result->reason, MotionStatus::TIMED_OUT);
+}
+TEST_F(TimedReferenceTest, ArrivalCriteriaValidateAndDoNotLeakToNextGoal) {
+  auto g = timed(); g.arrival_axis.x = .5; EXPECT_FALSE(send(g));
+  g = timed(); g.axial_tolerance_positive = .01; EXPECT_FALSE(send(g));
+  g = timed(); g.arrival_speed_limits[0] = -1.; EXPECT_FALSE(send(g));
+  g = timed(); g.arrival_axis.x = 1.; g.axial_tolerance_positive = .02;
+  g.arrival_speed_limits[2] = .1;
+  auto h = send(g); ASSERT_TRUE(h); auto result = client->async_get_result(h);
+  sample.pose[0] = .115; sample.pose[2] = .31; sample.reference_time = 11.;
+  sample.speeds.values[MotionSpeeds::ArmJoint] = .08;
+  ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
+  h = send(goal()); ASSERT_TRUE(h); result = client->async_get_result(h);
+  sample.reference_time = 30.; pump(180ms);
+  EXPECT_NE(result.wait_for(0ms), std::future_status::ready); // Default spherical gate restored.
+  sample.pose[0] = .1; pump(180ms);
+  EXPECT_NE(result.wait_for(0ms), std::future_status::ready); // Default joint-speed gate restored.
+  sample.speeds.values[MotionSpeeds::ArmJoint] = 0.;
+  ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
+}
+
+TEST_F(TimedReferenceTest, TransformsWholeTimedReferenceWithOneRigidFrame) {
+  tf2_ros::StaticTransformBroadcaster broadcaster(node);
+  geometry_msgs::msg::TransformStamped tf;
+  tf.header.frame_id = "base"; tf.child_frame_id = "timed_fixture"; tf.header.stamp = node->now();
+  tf.transform.translation.x = .1; tf.transform.translation.y = .2; tf.transform.translation.z = .3;
+  tf.transform.rotation.y = std::sqrt(.5); tf.transform.rotation.w = std::sqrt(.5);
+  broadcaster.sendTransform(tf); pump(300ms);
+  auto g = timed();
+  for (auto& p : g.waypoints) {
+    p.header.frame_id = "timed_fixture"; p.pose.position = geometry_msgs::msg::Point{};
+    p.pose.orientation.y = -std::sqrt(.5); p.pose.orientation.w = std::sqrt(.5);
+  }
+  g.waypoints.back().pose.position.x = .01;
+  auto h = send(g); ASSERT_TRUE(h); commit();
+  const auto& path = wrapped->getTargetTrajectories();
+  ASSERT_EQ(path.timeTrajectory.size(), 2u);
+  EXPECT_NEAR(path.stateTrajectory.front()[2], .3, 1e-12);
+  EXPECT_NEAR(path.stateTrajectory.back()[0], .1, 1e-12);
+  EXPECT_NEAR(path.stateTrajectory.back()[2], .29, 1e-12);
+  EXPECT_NEAR(path.stateTrajectory.back()[6], 1., 1e-12);
+  EXPECT_DOUBLE_EQ(path.timeTrajectory.back(), 10.37);
 }

@@ -55,12 +55,6 @@ MotionActionServer::MotionActionServer(rclcpp_lifecycle::LifecycleNode::SharedPt
   };
   for (size_t i = 0; i < names.size(); ++i)
     settle_limits_[i] = read_limit(names[i], settle_limits_[i]);
-  descent_settle_limits_ = settle_limits_;
-  descent_settle_limits_[MotionSpeeds::TcpLinear] = read_limit(
-      "vertical_descent_settle_tcp_linear_velocity", settle_limits_[MotionSpeeds::TcpLinear]);
-  descent_settle_limits_[MotionSpeeds::ArmJoint] = read_limit(
-      "vertical_descent_settle_joint_velocity", settle_limits_[MotionSpeeds::ArmJoint]);
-  descent_arrival_height_ = read_limit("vertical_descent_arrival_height", 0.0, true);
   settling_parameters_callback_ = node_->add_on_set_parameters_callback(
       [configured](const std::vector<rclcpp::Parameter>& parameters) {
         rcl_interfaces::msg::SetParametersResult result; result.successful = true;
@@ -206,10 +200,22 @@ rclcpp_action::GoalResponse MotionActionServer::goal(
       !std::isfinite(g->timeout) || g->timeout < 0 ||
       (g->timeout > 0 && g->timeout <= g->settle_time))
     return reject("invalid speed scale, tolerance, settle time or timeout");
+  const auto& axis = g->arrival_axis;
+  const Eigen::Vector3d arrival_axis(axis.x, axis.y, axis.z);
+  const double norm = arrival_axis.norm();
+  if (!arrival_axis.allFinite() || !std::isfinite(norm) ||
+      (norm != 0. && std::abs(norm - 1.) > 1e-6) ||
+      !std::isfinite(g->axial_tolerance_negative) || g->axial_tolerance_negative < 0. ||
+      !std::isfinite(g->axial_tolerance_positive) || g->axial_tolerance_positive < 0. ||
+      (norm == 0. && (g->axial_tolerance_negative != 0. || g->axial_tolerance_positive != 0.)) ||
+      !std::all_of(g->arrival_speed_limits.begin(), g->arrival_speed_limits.end(),
+                   [](double v) { return std::isfinite(v) && v >= 0.; }))
+    return reject("invalid per-goal arrival criteria");
   if (g->mode == Action::Goal::POSE) {
     if (!g->waypoints.empty() || !validPose(g->target.pose)) return reject("invalid pose goal");
-  } else if (g->mode == Action::Goal::PATH || g->mode == Action::Goal::CONTINUOUS_PATH) {
-    if (g->waypoints.empty() || g->waypoints.size() > 1000) return reject("path must contain 1..1000 poses");
+  } else if (g->mode == Action::Goal::PATH || g->mode == Action::Goal::CONTINUOUS_PATH || g->mode == Action::Goal::TIMED_PATH) {
+    const size_t capacity = g->mode == Action::Goal::TIMED_PATH ? 10000 : 1000;
+    if (g->waypoints.empty() || g->waypoints.size() > capacity) return reject("path is empty or exceeds sample capacity");
     for (const auto& p : g->waypoints) if (!validPose(p.pose)) return reject("invalid path pose");
   } else if (g->mode == Action::Goal::RELATIVE) {
     if (!g->waypoints.empty()) return reject("relative goal cannot also contain a path");
@@ -219,6 +225,7 @@ rclcpp_action::GoalResponse MotionActionServer::goal(
       return reject("nonfinite relative motion");
   } else return reject("unknown motion mode");
   std::string error;
+  if (!reference_->validateTimedGoal(*g, error)) return reject(error.c_str());
   if (!reference_->validateWholeBodyGoal(*g, error)) return reject(error.c_str());
   if (!reference_->claimMotion()) return reject("reference ownership unavailable");
   reserved_ = true;
@@ -234,12 +241,14 @@ void MotionActionServer::accepted(std::shared_ptr<Handle> handle) {
   message_ = "Executing";
   position_error_ = orientation_error_ = std::numeric_limits<double>::infinity();
   base_errors_ = {0, 0};
+  arrival_limits_ = settle_limits_;
+  const auto& limits = handle_->get_goal()->arrival_speed_limits;
+  for (size_t i = 0; i < limits.size(); ++i) if (limits[i] > 0.) arrival_limits_[i] = limits[i];
   const auto sample = runtime_->samples.read();
   const auto pose = Eigen::Map<const Eigen::Matrix<double, 7, 1>>(sample.pose.data()).eval();
   if (!runtime_->active || sample.state != MotionStatus::IDLE || !fresh(sample) ||
       !reference_->startMotion(*handle_->get_goal(), pose, target_, end_time_, message_,
-          Eigen::Map<const Eigen::VectorXd>(sample.whole_body_state.data(), sample.whole_body_size),
-          &descent_arrival_depth_)) {
+          Eigen::Map<const Eigen::VectorXd>(sample.whole_body_state.data(), sample.whole_body_size))) {
     reason_ = MotionStatus::INVALID_GOAL;
     if (message_ == "Executing") message_ = "Controller stopped before goal acceptance";
     finish(false, sample);  // No motion reference was committed.
@@ -332,18 +341,21 @@ void MotionActionServer::tick() {
     }
     if (!stopping_) {
       const auto& target = target_.pose.position;
-      const double dz = sample.pose[2] - target.z;
-      const bool position_reached = descent_arrival_depth_ > 0.0 ?
-          (std::hypot(sample.pose[0] - target.x, sample.pose[1] - target.y) <= g.position_tolerance &&
-           dz <= descent_arrival_height_ && dz >= -descent_arrival_depth_) : position_error_ <= g.position_tolerance;
+      const Eigen::Vector3d error(sample.pose[0]-target.x, sample.pose[1]-target.y, sample.pose[2]-target.z);
+      Eigen::Vector3d axis(g.arrival_axis.x, g.arrival_axis.y, g.arrival_axis.z);
+      if (axis.squaredNorm() > 0.) axis.normalize();
+      const double axial = axis.dot(error);
+      const bool position_reached = axis.squaredNorm() > 0. ?
+          ((error - axial*axis).norm() <= g.position_tolerance &&
+           axial >= -g.axial_tolerance_negative && axial <= g.axial_tolerance_positive) :
+          position_error_ <= g.position_tolerance;
       const bool at_target = sample.reference_time >= end_time_ && position_reached &&
           orientation_error_ <= g.orientation_tolerance &&
           (g.base_position_weight == 0 || base_errors_[0] <= g.base_position_tolerance) &&
           (g.base_yaw_weight == 0 || base_errors_[1] <= g.base_yaw_tolerance);
       const bool gripper_arrived = reference_->gripperAtTarget(
           Eigen::Map<const Eigen::VectorXd>(sample.whole_body_state.data(), sample.whole_body_size), sample.gripper_speed);
-      const auto& arrival_limits = descent_arrival_depth_ > 0.0 ? descent_settle_limits_ : settle_limits_;
-      const bool arrived = at_target && belowSettleLimits(sample, arrival_limits) && gripper_arrived;
+      const bool arrived = at_target && belowSettleLimits(sample, arrival_limits_) && gripper_arrived;
       if (!arrived) settled_ns_ = 0;
       else if (!settled_ns_) settled_ns_ = sample.received_ns;
       status.state = at_target ? MotionStatus::SETTLING : MotionStatus::EXECUTING;

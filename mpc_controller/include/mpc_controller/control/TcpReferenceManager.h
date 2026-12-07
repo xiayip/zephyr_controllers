@@ -46,6 +46,8 @@ public:
   void configureGripper(GripperConfig config);
   bool gripperAtTarget(const ocs2::vector_t& state, double speed) const;
   const std::shared_ptr<WholeBodyReference>& wholeBodyReference() const { return whole_body_; }
+  bool validateTimedGoal(const zephyr_msgs::action::ExecuteCartesianMotion::Goal& goal,
+                         std::string& error) const;
   bool validateWholeBodyGoal(const zephyr_msgs::action::ExecuteCartesianMotion::Goal& goal,
                             std::string& error) const;
   // Executor-only final base errors, disabled coordinates report zero.
@@ -69,8 +71,7 @@ public:
   bool startMotion(const zephyr_msgs::action::ExecuteCartesianMotion::Goal& goal,
                    const ocs2::vector_t& measured_pose,
                    geometry_msgs::msg::PoseStamped& target, double& end_time,
-                   std::string& error, const ocs2::vector_t& measured_state = ocs2::vector_t(),
-                   double* descent_arrival_depth = nullptr);
+                   std::string& error, const ocs2::vector_t& measured_state = ocs2::vector_t());
   bool consumeFailure() {
     return failed_.exchange(false, std::memory_order_acq_rel);
   }
@@ -102,7 +103,7 @@ private:
   void plan(const std::vector<ocs2::vector_t> &poses, double duration,
             const ocs2::vector_t* start = nullptr, double speed_scale = 1.0,
             bool continuous = false, const ocs2::vector_array_t& body_states = {},
-            const ocs2::vector_t& body_weights = ocs2::vector_t(), bool finite_path = false);
+            const ocs2::vector_t& body_weights = ocs2::vector_t());
   void commit(ocs2::TargetTrajectories target,
               std::shared_ptr<const WholeBodyTrajectory> body = nullptr);
   void prepareWholeBody(const zephyr_msgs::action::ExecuteCartesianMotion::Goal& goal,
@@ -144,7 +145,6 @@ private:
       max_angular_jerk_{4.0};
   double continuous_max_deviation_{0.0};
   bool continuous_local_timing_{false};
-  double path_max_linear_{0.0}, path_max_downward_{0.0}, descent_arrival_depth_{0.0};
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr reference_path_pub_; // Mock-only diagnostics.
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr base_reference_path_pub_;

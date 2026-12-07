@@ -19,7 +19,7 @@ find_package(pinocchio REQUIRED)
 find_package(Boost CONFIG REQUIRED)
 set(controller_dependencies
   pluginlib controller_interface hardware_interface ament_index_cpp
-  rclcpp rclcpp_lifecycle rclcpp_action rcl_interfaces zephyr_msgs
+  rclcpp rclcpp_lifecycle rclcpp_action rcl_interfaces zephyr_msgs cartesian_reference
   geometry_msgs nav_msgs sensor_msgs std_msgs std_srvs visualization_msgs realtime_tools urdf
   tf2 tf2_ros tf2_geometry_msgs moveit_msgs
   ocs2_core ocs2_oc ocs2_mpc ocs2_ddp ocs2_msgs ocs2_mobile_manipulator
@@ -36,7 +36,6 @@ add_library(${controller_target} SHARED
   src/control/BaseKinematics.cpp
   src/control/TcpKinematics.cpp
   src/control/TcpReferenceManager.cpp
-  src/control/ContinuousTcpPath.cpp
   src/control/WholeBodyReference.cpp
   src/control/UrdfMimic.cpp
   src/control/MotionActionServer.cpp
@@ -118,10 +117,6 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_controller_switcher rclcpp controller_manager_msgs)
   ament_add_gtest(test_reference_handoff test/test_reference_handoff.cpp)
   target_link_libraries(test_reference_handoff ${controller_target} Threads::Threads)
-  ament_add_gtest(test_continuous_tcp_path test/test_continuous_tcp_path.cpp src/control/ContinuousTcpPath.cpp)
-  target_include_directories(test_continuous_tcp_path PRIVATE include)
-  target_compile_features(test_continuous_tcp_path PRIVATE cxx_std_17)
-  target_link_libraries(test_continuous_tcp_path Eigen3::Eigen)
   ament_add_gtest(test_motion_action test/test_motion_action.cpp)
   target_link_libraries(test_motion_action ${controller_target} Threads::Threads)
   ament_add_gtest(test_whole_body_reference test/test_whole_body_reference.cpp)

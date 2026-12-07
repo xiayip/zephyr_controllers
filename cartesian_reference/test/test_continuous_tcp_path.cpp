@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <gtest/gtest.h>
-#include <mpc_controller/control/ContinuousTcpPath.h>
+#include <cartesian_reference/ContinuousTcpPath.h>
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
-using namespace zephyr::mpc;
+using namespace zephyr::reference;
 namespace {
 Eigen::VectorXd pose(double x, double y = 0, double z = 0, double yaw = 0) {
   Eigen::VectorXd p(7);
@@ -169,7 +169,8 @@ TEST(ContinuousTcpPath, DownwardCapBoundsCurvedDescentWithoutSlowingAnAscent) {
   const std::vector<Eigen::VectorXd> points{pose(0, 0, .1), pose(.1, 0, .2), pose(.2, 0, .02)};
   const auto original = makeContinuousTcpPath(points, limits);
   const auto ascent = makeContinuousTcpPath({points.front(), points[1]}, limits);
-  limits.downward_velocity = .01;
+  limits.velocity_direction = -Eigen::Vector3d::UnitZ();
+  limits.directional_velocity = .01;
   const auto bounded = makeContinuousTcpPath(points, limits);
   EXPECT_GT(bounded.times.back(), original.times.back());
   for (size_t i = 1; i < bounded.poses.size(); ++i)
@@ -177,7 +178,7 @@ TEST(ContinuousTcpPath, DownwardCapBoundsCurvedDescentWithoutSlowingAnAscent) {
               (bounded.times[i]-bounded.times[i-1]), .010001);
   EXPECT_DOUBLE_EQ(makeContinuousTcpPath({points.front(), points[1]}, limits).times.back(), ascent.times.back());
   for (double invalid : {-1., std::numeric_limits<double>::quiet_NaN()}) {
-    limits.downward_velocity = invalid;
+    limits.directional_velocity = invalid;
     EXPECT_THROW(makeContinuousTcpPath(points, limits), std::invalid_argument);
   }
 }
@@ -189,7 +190,9 @@ TEST(ContinuousTcpPath, LocalTimingKeepsPhysicalDerivativeLimitsAcrossEverySplin
     points.push_back(pose(.42*s, 0., .02+.06*s+.32*t*(1-t), .3*s));
   }
   points.push_back(pose(.42, 0., .06, .3));
-  TcpPathLimits limits{.15,.5,.3,1.,5.,10.,.0005,.005,.0495};
+  TcpPathLimits limits{.15,.5,.3,1.,5.,10.,.0005,.005};
+  limits.velocity_direction = -Eigen::Vector3d::UnitZ();
+  limits.directional_velocity = .0495;
   const auto conservative = makeContinuousTcpPath(points, limits);
   limits.local_time_bounds = true;
   const auto path = makeContinuousTcpPath(points, limits);
@@ -209,7 +212,7 @@ TEST(ContinuousTcpPath, LocalTimingKeepsPhysicalDerivativeLimitsAcrossEverySplin
     const auto yaw = [](const Eigen::VectorXd& p) { return 2*std::atan2(p[5],p[6]); };
     v[3] = (yaw(path.poses[i])-yaw(path.poses[j]))/dt;
     EXPECT_LE(v.head<3>().norm(), limits.linear_velocity*1.0001);
-    EXPECT_LE(-v[2], limits.downward_velocity*1.0001);
+    EXPECT_LE(-v[2], limits.directional_velocity*1.0001);
     EXPECT_LE(std::abs(v[3]), limits.angular_velocity*1.0001);
     if (k > 1) {
       const Eigen::Vector4d a = (v-previous_v)/(vt-previous_vt);
@@ -225,4 +228,22 @@ TEST(ContinuousTcpPath, LocalTimingKeepsPhysicalDerivativeLimitsAcrossEverySplin
     }
     previous_v = v; previous_vt = vt;
   }
+}
+
+TEST(ContinuousTcpPath, DirectionalBoundIsFrameIndependent) {
+  const Eigen::Matrix3d r = Eigen::AngleAxisd(.7, Eigen::Vector3d(1,2,3).normalized()).toRotationMatrix();
+  std::vector<Eigen::VectorXd> original{pose(0,0,.1), pose(.1,0,.2), pose(.2,0,.02)};
+  auto rotated = original;
+  for (auto& p : rotated) p.head<3>() = r * p.head<3>();
+  TcpPathLimits l; l.directional_velocity = .01; l.velocity_direction = -Eigen::Vector3d::UnitZ();
+  const auto a = makeContinuousTcpPath(original, l);
+  l.velocity_direction = r * l.velocity_direction;
+  const auto b = makeContinuousTcpPath(rotated, l);
+  ASSERT_EQ(a.times.size(), b.times.size());
+  for (size_t i = 0; i < a.times.size(); ++i) {
+    EXPECT_NEAR(a.times[i], b.times[i], 1e-10);
+    EXPECT_LT((r*a.poses[i].head<3>()-b.poses[i].head<3>()).norm(), 1e-10);
+  }
+  l.velocity_direction.setZero();
+  EXPECT_THROW(makeContinuousTcpPath(original, l), std::invalid_argument);
 }

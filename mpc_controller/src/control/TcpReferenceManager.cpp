@@ -126,9 +126,6 @@ void TcpReferenceManager::subscribe(
   max_angular_acc_ = parameter("movel_max_angular_acceleration", 2.0);
   max_linear_jerk_ = parameter("movel_max_linear_jerk", 2.0);
   max_angular_jerk_ = parameter("movel_max_angular_jerk", 4.0);
-  path_max_linear_ = parameter("path_max_linear_velocity", 0.0, true);
-  path_max_downward_ = parameter("path_max_downward_velocity", 0.0, true);
-  descent_arrival_depth_ = parameter("vertical_descent_arrival_depth", 0.0, true);
   continuous_max_deviation_ = parameter("movel_continuous_max_deviation", 0.0, true);
   continuous_local_timing_ = node->has_parameter("movel_continuous_local_timing") ?
       node->get_parameter("movel_continuous_local_timing").as_bool() :
@@ -345,8 +342,7 @@ bool TcpReferenceManager::transformPath(const nav_msgs::msg::Path &path,
 void TcpReferenceManager::plan(const std::vector<vector_t> &goals,
                                double requested_duration, const vector_t* measured_start,
                                double speed_scale, bool continuous,
-                               const vector_array_t& body_states, const vector_t& body_weights,
-                               bool finite_path) {
+                               const vector_array_t& body_states, const vector_t& body_weights) {
   vector_t start = measured_start ? *measured_start : sample(time_);
   const auto finish = [&](scalar_array_t times, vector_array_t poses, scalar_array_t knots) {
     std::shared_ptr<WholeBodyTrajectory> body;
@@ -362,11 +358,10 @@ void TcpReferenceManager::plan(const std::vector<vector_t> &goals,
     times_ = std::move(times); poses_ = std::move(poses); target_ = poses_.back();
   };
   if (continuous) {
-    const double linear_velocity = finite_path && path_max_linear_ > 0.0 ? path_max_linear_ : max_linear_;
-    TcpPathLimits limits{linear_velocity * speed_scale, max_angular_ * speed_scale,
+    TcpPathLimits limits{max_linear_ * speed_scale, max_angular_ * speed_scale,
         max_linear_acc_ * speed_scale, max_angular_acc_ * speed_scale,
         max_linear_jerk_ * speed_scale, max_angular_jerk_ * speed_scale,
-        interval_, continuous_max_deviation_, finite_path ? path_max_downward_ * speed_scale : 0.0,
+        interval_, continuous_max_deviation_,
         continuous_local_timing_};
     std::vector<vector_t> points{start};
     points.insert(points.end(), goals.begin(), goals.end());
@@ -396,17 +391,13 @@ void TcpReferenceManager::plan(const std::vector<vector_t> &goals,
   scalar_array_t times{time_};
   scalar_array_t knots{time_};
   vector_array_t poses{start};
-  const double linear_velocity = finite_path && path_max_linear_ > 0.0 ? path_max_linear_ : max_linear_;
   double elapsed = 0.0;
   for (const auto &goal : goals) {
     const double distance = (goal.head<3>() - start.head<3>()).norm();
     const double angle = quaternion(start).angularDistance(quaternion(goal));
-    // The quintic has peak velocity 1.875 times its mean along every axis.
-    const double descent_time = finite_path && path_max_downward_ > 0.0 ?
-        1.875 * std::max(0.0, start[2] - goal[2]) / (path_max_downward_ * speed_scale) : 0.0;
     const double duration =
-        std::max({interval_, descent_time, requested_duration / goals.size(),
-                  minimumDuration(distance, linear_velocity * speed_scale, max_linear_acc_ * speed_scale,
+        std::max({interval_, requested_duration / goals.size(),
+                  minimumDuration(distance, max_linear_ * speed_scale, max_linear_acc_ * speed_scale,
                                   max_linear_jerk_ * speed_scale),
                   minimumDuration(angle, max_angular_ * speed_scale, max_angular_acc_ * speed_scale,
                                   max_angular_jerk_ * speed_scale)});
@@ -466,6 +457,24 @@ void TcpReferenceManager::endProfileChange() {
   std::lock_guard<std::mutex> lock(mutex_);
   profile_change_pending_ = false;
   ++input_generation_;
+}
+bool TcpReferenceManager::validateTimedGoal(
+    const zephyr_msgs::action::ExecuteCartesianMotion::Goal& g, std::string& error) const {
+  using Goal = zephyr_msgs::action::ExecuteCartesianMotion::Goal;
+  const auto reject = [&](const char* text) { error = text; return false; };
+  if (g.mode != Goal::TIMED_PATH)
+    return g.time_from_start.empty() || reject("time_from_start requires TIMED_PATH");
+  if (g.waypoints.size() < 2 || g.waypoints.size() > 10000 ||
+      g.time_from_start.size() != g.waypoints.size() || g.time_from_start.front() != 0. ||
+      g.time_from_start.back() > 3600. || g.speed_scale != 1. || !g.whole_body_references.empty())
+    return reject("Invalid timed path dimensions, scale or whole-body extension");
+  const auto& header = g.waypoints.front().header;
+  for (size_t i = 0; i < g.waypoints.size(); ++i)
+    if (!std::isfinite(g.time_from_start[i]) ||
+        (i && g.time_from_start[i] <= g.time_from_start[i-1]) ||
+        g.waypoints[i].header.frame_id != header.frame_id || g.waypoints[i].header.stamp != header.stamp)
+      return reject("Timed path requires ordered finite times and one TF frame/stamp");
+  return true;
 }
 bool TcpReferenceManager::validateWholeBodyGoal(
     const zephyr_msgs::action::ExecuteCartesianMotion::Goal& g, std::string& error) const {
@@ -576,15 +585,30 @@ std::array<double, 2> TcpReferenceManager::wholeBodyErrors(const vector_t& state
 bool TcpReferenceManager::startMotion(
     const zephyr_msgs::action::ExecuteCartesianMotion::Goal& request,
     const vector_t& measured_pose, geometry_msgs::msg::PoseStamped& target,
-    double& end_time, std::string& error, const vector_t& measured_state,
-    double* descent_arrival_depth) {
+    double& end_time, std::string& error, const vector_t& measured_state) {
   using Goal = zephyr_msgs::action::ExecuteCartesianMotion::Goal;
   std::lock_guard<std::mutex> lock(mutex_);
   try {
     if (!motion_owned_ || profile_change_pending_ || !target_session_.accepts(motion_session_))
       throw std::runtime_error("Controller no longer ready for this motion");
+    if (!validateTimedGoal(request, error)) throw std::invalid_argument(error);
     vector_array_t goals;
-    if (request.mode == Goal::RELATIVE) {
+    if (request.mode == Goal::TIMED_PATH) {
+      // Transform the entire reference with one rigid transform, never a moving
+      // "latest" transform separately for each sample. Timing stays caller-owned.
+      auto origin = request.waypoints.front();
+      origin.pose = geometry_msgs::msg::Pose{}; origin.pose.orientation.w = 1.;
+      vector_t frame;
+      if (!transform(origin, frame)) throw std::invalid_argument("Timed path TF unavailable");
+      const auto rotation = quaternion(frame);
+      for (const auto& p : request.waypoints) {
+        auto converted = poseVector(p.pose);
+        converted.head<3>() = frame.head<3>() + rotation * converted.head<3>();
+        converted.tail<4>() = (rotation * quaternion(converted)).normalized().coeffs();
+        if (!converted.allFinite()) throw std::invalid_argument("Timed path frame transform overflow");
+        goals.push_back(std::move(converted));
+      }
+    } else if (request.mode == Goal::RELATIVE) {
       vector_t p = measured_pose;
       const auto& d = request.relative;
       Eigen::Vector3d translation(d.twist.linear.x, d.twist.linear.y, d.twist.linear.z);
@@ -612,20 +636,25 @@ bool TcpReferenceManager::startMotion(
       }
     }
     if (goals.empty()) throw std::invalid_argument("Empty motion");
-    vector_array_t body_states;
-    vector_t body_weights;
-    prepareWholeBody(request, measured_state, body_states, body_weights);
     time_ = observation_time_.load(std::memory_order_acquire);
-    const bool finite_path = request.mode == Goal::PATH || request.mode == Goal::CONTINUOUS_PATH;
-    plan(goals, 0.0, &measured_pose, request.speed_scale, request.mode == Goal::CONTINUOUS_PATH,
-         body_states, body_weights, finite_path);
-    if (descent_arrival_depth) {
-      *descent_arrival_depth = 0.0;
-      if (finite_path && !mobile_ && body_states.empty() && goals.size() >= 2) {
-        const auto leg = (goals.back() - goals[goals.size() - 2]).eval();
-        if (leg.head<2>().norm() < 1e-6 && -leg[2] > descent_arrival_depth_)
-          *descent_arrival_depth = descent_arrival_depth_;
+    if (request.mode == Goal::TIMED_PATH) {
+      if ((goals.front().head<3>() - measured_pose.head<3>()).norm() > .005 ||
+          quaternion(goals.front()).angularDistance(quaternion(measured_pose)) > .03)
+        throw std::invalid_argument("Timed path start differs from fresh measured TCP");
+      scalar_array_t times = request.time_from_start;
+      for (size_t i = 0; i < times.size(); ++i) {
+        times[i] += time_;
+        if (!std::isfinite(times[i]) || (i && times[i] <= times[i-1]))
+          throw std::invalid_argument("Timed path timestamps lose precision");
       }
+      commit(TargetTrajectories(times, goals, vector_array_t(times.size(), vector_t::Zero(input_dim_))));
+      times_ = std::move(times); poses_ = std::move(goals); target_ = poses_.back();
+    } else {
+      vector_array_t body_states;
+      vector_t body_weights;
+      prepareWholeBody(request, measured_state, body_states, body_weights);
+      plan(goals, 0.0, &measured_pose, request.speed_scale, request.mode == Goal::CONTINUOUS_PATH,
+           body_states, body_weights);
     }
     end_time = times_.back();
     target.header.frame_id = base_frame_;
