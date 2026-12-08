@@ -382,3 +382,39 @@ TEST_F(ReferenceHandoff, ProfileReleaseNeverReplaysCachedTwistAndAcceptsFreshTar
     EXPECT_TRUE(reference->claimMotion());
     reference->releaseMotion();
 }
+
+TEST_F(ReferenceHandoff, PersistentEndpointsAcceptOnlyTheSelectedInputMode) {
+    ASSERT_TRUE(reference->requestReset(pose, 10));
+    ASSERT_TRUE(spinUntilReset());
+    reference->setAcceptingTargets(true);
+    geometry_msgs::msg::PoseStamped target;
+    target.header.frame_id = "base";
+    target.pose.position.x = .1; target.pose.position.y = .2; target.pose.position.z = .34;
+    target.pose.orientation.w = 1;
+    EXPECT_FALSE(reference->acceptStreamingPose(target));
+    EXPECT_EQ(committedTarget(), pose);
+    reference->setAcceptingTargets(false);
+    reference->mutableConfiguration().input = ControllerConfiguration::Input::PoseStream;
+    reference->setAcceptingTargets(true);
+    send("tcp_target", target.pose);
+    send("tcp_target/stamped", target);
+    geometry_msgs::msg::TwistStamped delta;
+    delta.twist.linear.z = .1;
+    send("tcp_target/relative", delta);
+    send("tcp_target/twist", delta.twist);
+    nav_msgs::msg::Path path;
+    path.header.frame_id = "base"; path.poses.push_back(target);
+    send("target_path", path);
+    send("target_path/continuous", path);
+    EXPECT_EQ(committedTarget(), pose);
+    ASSERT_TRUE(reference->acceptStreamingPose(target));
+    EXPECT_DOUBLE_EQ(committedTarget()(2), .34);
+    reference->setAcceptingTargets(false);
+    reference->mutableConfiguration().input = ControllerConfiguration::Input::Standard;
+    ASSERT_TRUE(reference->requestReset(pose, 11));
+    ASSERT_TRUE(spinUntilReset());
+    reference->setAcceptingTargets(true);
+    EXPECT_FALSE(reference->acceptStreamingPose(target));
+    send("tcp_target", target.pose);
+    EXPECT_DOUBLE_EQ(committedTarget()(2), .34);
+}

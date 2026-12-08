@@ -29,7 +29,8 @@ MotionProfileServer::MotionProfileServer(
     const rclcpp_lifecycle::LifecycleNode::SharedPtr& node,
     std::shared_ptr<TcpReferenceManager> reference,
     std::shared_ptr<RuntimeMotionProfile> profile,
-    std::shared_ptr<MotionRuntime> runtime)
+    std::shared_ptr<MotionRuntime> runtime,
+    rclcpp::CallbackGroup::SharedPtr callback_group)
     : node_(node), reference_(std::move(reference)), profile_(std::move(profile)),
       runtime_(std::move(runtime)) {
   runtime_->profile_output_allowed = false;
@@ -39,8 +40,8 @@ MotionProfileServer::MotionProfileServer(
   service_ = node_->create_service<SetProfile>("~/set_motion_profile",
       [this](SetProfile::Request::SharedPtr req, SetProfile::Response::SharedPtr res) {
         request(*req, *res);
-      });
-  timer_ = node_->create_wall_timer(std::chrono::milliseconds(50), [this] { tick(); });
+      }, rclcpp::ServicesQoS(), callback_group);
+  timer_ = node_->create_wall_timer(std::chrono::milliseconds(50), [this] { tick(); }, callback_group);
 }
 
 void MotionProfileServer::request(const SetProfile::Request& req, SetProfile::Response& res) {

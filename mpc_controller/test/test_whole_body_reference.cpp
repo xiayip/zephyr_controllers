@@ -11,6 +11,19 @@
 using namespace zephyr::mpc;
 using namespace ocs2;
 
+TEST(WholeBodyPath, CallerTimingPreservesKnotsAndYawWithoutStretching) {
+  vector_t a(3),b(3),c(3); a<<0,0,3.1;b<<.4,.2,-3.1;c<<1,.3,-3.;
+  auto p=makeTimedWholeBodyTrajectory({10,10.1,10.5},{a,b,c},vector_t::Ones(3),2);
+  EXPECT_DOUBLE_EQ(p->times.back(),10.5);
+  EXPECT_NEAR(p->sample(10.05)[0],.2,1e-12);
+  EXPECT_NEAR(p->sample(10.1)[1],.2,1e-12);
+  EXPECT_NEAR(p->sample(10.05)[2],M_PI,1e-12);
+  EXPECT_DOUBLE_EQ(p->sample(11)[0],1.);
+  EXPECT_THROW(p->stretch(2),std::invalid_argument);
+  EXPECT_THROW(makeTimedWholeBodyTrajectory({0,0},{a,b},vector_t::Ones(3),2),std::invalid_argument);
+  EXPECT_THROW(makeTimedWholeBodyTrajectory({0,1},{a},vector_t::Ones(3),2),std::invalid_argument);
+}
+
 TEST(WholeBodyPath, MonotoneContinuousPassageAndVelocityBound) {
   vector_array_t points{vector_t::Zero(4), vector_t::Constant(4, 1), vector_t::Constant(4, 2)};
   auto p = makeWholeBodyTrajectory({0, 1, 2}, points, vector_t::Ones(4), -1, vector_t::Constant(4, .4));
@@ -197,6 +210,25 @@ TEST_F(WholeBodyHandoff, GripperReferenceHoldResetLimitsAndArrival) {
   ref->releaseMotion();
   // Subsequent TCP-only motion keeps the final closure, not the original .4.
   g.whole_body_references.clear(); g.posture_weight=0;
+  ASSERT_TRUE(ref->claimMotion());
+  ASSERT_TRUE(ref->startMotion(g,pose,target,end,error,measured))<<error;
+  ref->preSolverRun(10,15,measured);
+  EXPECT_DOUBLE_EQ(ref->wholeBodyReference()->solver->states.back()[1],.8);
+  ref->releaseMotion();
+  g.mode=g.TIMED_PATH;g.speed_scale=1.;g.time_from_start={0.,.2};
+  auto start=g.target;start.pose.position.x=.2;g.waypoints={start,g.target};
+  ASSERT_TRUE(ref->claimMotion());
+  // TCP-only timed commands never required a whole-body observation and keep
+  // the previous gripper target, even while that optional DoF is still moving.
+  ASSERT_TRUE(ref->startMotion(g,pose,target,end,error))<<error;
+  ref->preSolverRun(10,15,measured);
+  EXPECT_DOUBLE_EQ(ref->wholeBodyReference()->solver->states.back()[1],.8);
+  ref->releaseMotion();
+  g.posture_weight=.1;g.whole_body_references.resize(2);
+  for(auto& item:g.whole_body_references) {
+    item.posture.name={"j1"};item.posture.position={0.};
+  }
+  measured[1]=.7;
   ASSERT_TRUE(ref->claimMotion());
   ASSERT_TRUE(ref->startMotion(g,pose,target,end,error,measured))<<error;
   ref->preSolverRun(10,15,measured);

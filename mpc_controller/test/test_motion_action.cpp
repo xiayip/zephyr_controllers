@@ -131,6 +131,23 @@ TEST_F(MotionActionTest, ArrivalRequiresActualFeedbackAndSettlingAfterTrajectory
   EXPECT_TRUE(result.get().result->success);
 }
 
+TEST_F(MotionActionTest, ReactivationAwaitsCurrentEpochButNeverAdmitsOldFeedback) {
+  pump(60ms);
+  runtime->active=false; runtime->activate();
+  pump(60ms,false);
+  EXPECT_EQ(latest_status.state,MotionStatus::INITIALIZING);
+  EXPECT_FALSE(latest_status.feedback_valid);
+  pump(220ms,false);
+  EXPECT_EQ(latest_status.state,MotionStatus::FAULT);
+  EXPECT_EQ(latest_status.reason,MotionStatus::FEEDBACK_UNAVAILABLE);
+  pump(60ms);
+  EXPECT_EQ(latest_status.state,MotionStatus::IDLE);
+  EXPECT_TRUE(latest_status.feedback_valid);
+  runtime->active=false; runtime->activate();
+  sample.valid=false; pump(60ms);
+  EXPECT_EQ(latest_status.state,MotionStatus::FAULT);
+}
+
 TEST_F(MotionActionTest, TcpArrivalCannotCompleteBeforeRequestedBaseYawAndPosition) {
   auto g=goal();
   g.base_position_weight=5; g.base_yaw_weight=5;
@@ -499,6 +516,26 @@ TEST_F(StreamMotionTest, ContinuousStampedInputDoesNotGenerateFourSecondPath) {
   EXPECT_NEAR(reference_target.stateTrajectory.back()[2],0.31,1e-9);
   EXPECT_FALSE(send(goal())); // no competing finite Action
 }
+TEST_F(StreamMotionTest, StreamIntakeDoesNotWaitForTheParentExecutor) {
+  auto publisher = node->create_publisher<geometry_msgs::msg::PoseStamped>(streamTopic(), 1);
+  publisher->on_activate();
+  pump(30ms);
+  publishTarget(); ASSERT_TRUE(enable(true)->success);
+  auto target = goal().target;
+  target.pose.position.z = .3;
+  const auto deadline = std::chrono::steady_clock::now() + 160ms;
+  // Model a controller-manager/ordinary callback occupying its executor. The
+  // hardware feedback and source remain live on their own threads in production.
+  // Do not spin the parent executor during this interval.
+  while (std::chrono::steady_clock::now() < deadline) {
+    refresh();
+    target.header.stamp = node->now();
+    publisher->publish(target);
+    std::this_thread::sleep_for(5ms);
+  }
+  EXPECT_LT(motionSteadyNs() - runtime->stream_received_ns.load(), 50000000);
+  EXPECT_FALSE(runtime->streamExpired(motionSteadyNs()));
+}
 TEST_F(StreamMotionTest, DisableWaitsForHoldAndMeasuredStandstill) {
   publishTarget(); ASSERT_TRUE(enable(true)->success);
   EXPECT_FALSE(enable(false)->success);
@@ -521,10 +558,19 @@ TEST_F(StreamMotionTest, ActivationCannotReuseOldStream) {
 
 TEST_F(StreamMotionTest, PublicTargetsCannotCompeteWithTheExclusiveStream) {
   publishTarget(); ASSERT_TRUE(enable(true)->success);
-  EXPECT_EQ(node->count_subscribers("/motion_test/tcp_target"), 0u);
-  EXPECT_EQ(node->count_subscribers("/motion_test/tcp_target/stamped"), 0u);
-  EXPECT_EQ(node->count_subscribers("/motion_test/target_path"), 0u);
-  EXPECT_EQ(node->count_subscribers("/motion_test/tcp_target/twist"), 0u);
+  // Endpoints remain available across mode changes, but public targets cannot
+  // replace the gated stream's reference or refresh its command watchdog.
+  auto pub = node->create_publisher<geometry_msgs::msg::Pose>("tcp_target", 1);
+  pub->on_activate(); pump(20ms);
+  ASSERT_EQ(pub->get_subscription_count(), 1u);
+  commit();
+  const auto before = wrapped->getTargetTrajectories().stateTrajectory.back();
+  const auto receipt = runtime->stream_received_ns.load();
+  auto target = goal().target.pose;
+  target.position.z = .5;
+  pub->publish(target); pump(20ms); commit();
+  EXPECT_EQ(wrapped->getTargetTrajectories().stateTrajectory.back(), before);
+  EXPECT_EQ(runtime->stream_received_ns.load(), receipt);
   EXPECT_FALSE(send(goal()));
 }
 
@@ -560,6 +606,46 @@ TEST_F(StreamMotionTest, DisableAfterDeactivationRequiresConfirmedLifecycleHold)
   runtime->stopped_epoch = runtime->activation_epoch.load();
   EXPECT_TRUE(enable(false)->success);
   EXPECT_FALSE(runtime->stream_enabled.load());
+}
+
+namespace {
+class StandardStreamDisableTest : public StreamMotionTest {
+protected:
+  bool streamMode() const override { return false; }
+};
+}
+TEST_F(StandardStreamDisableTest, DisableStopsReadyProfileWithoutClearingItsFault) {
+  sample.state=MotionStatus::FAULT; sample.reason=MotionStatus::POLICY_FAILED; refresh();
+  EXPECT_FALSE(enable(true)->success);
+  EXPECT_FALSE(enable(false)->success);
+  EXPECT_TRUE(runtime->stopRequested());
+  stopAck(); pump(100ms);
+  sample.state=MotionStatus::FAULT; sample.valid=false; pump(20ms);
+  EXPECT_FALSE(enable(false)->success);
+  sample.valid=true; sample.speeds.values[MotionSpeeds::ArmJoint]=.1; pump(20ms);
+  EXPECT_FALSE(enable(false)->success);
+  sample.speeds.values.fill(0); pump(20ms);
+  EXPECT_TRUE(enable(false)->success);
+  EXPECT_FALSE(runtime->stream_enabled.load());
+  EXPECT_EQ(sample.reason,MotionStatus::POLICY_FAILED);
+  runtime->active=false; runtime->stopped_epoch=runtime->activation_epoch.load();
+  EXPECT_FALSE(runtime->canReconfigure()); // Stopping is not permission to clear/restart a fault.
+}
+TEST_F(StandardStreamDisableTest, DisableCancelsFiniteMotionOnlyAfterStopAcknowledgement) {
+  auto h=send(goal()); ASSERT_TRUE(h); auto result=client->async_get_result(h);
+  EXPECT_FALSE(enable(false)->success);
+  EXPECT_NE(result.wait_for(0ms),std::future_status::ready);
+  stopAck(); pump(100ms);
+  ASSERT_TRUE(wait(result)); EXPECT_EQ(result.get().code,rclcpp_action::ResultCode::ABORTED);
+  sample.state=MotionStatus::IDLE; pump(20ms);
+  EXPECT_TRUE(enable(false)->success);
+  EXPECT_FALSE(enable(true)->success); // Standard mode still cannot accept streaming commands.
+}
+TEST_F(StandardStreamDisableTest, InactiveReadyProfileRequiresLifecycleHoldConfirmation) {
+  runtime->active=false;
+  EXPECT_FALSE(enable(false)->success);
+  runtime->stopped_epoch=runtime->activation_epoch.load();
+  EXPECT_TRUE(enable(false)->success);
 }
 
 namespace {
@@ -724,6 +810,25 @@ TEST_F(TimedReferenceTest, PreservesCallerSamplesAndTimesWithoutRetiming) {
   pump(180ms); EXPECT_NE(result.wait_for(0ms), std::future_status::ready);
   sample.reference_time = 10.37;
   ASSERT_TRUE(wait(result)); EXPECT_TRUE(result.get().result->success);
+}
+
+TEST_F(TimedReferenceTest, PostureUsesIdenticalCallerTimingAndRejectsStartJump) {
+  auto g=timed();g.posture_weight=12.;g.whole_body_references.resize(2);
+  for(auto& r:g.whole_body_references)r.posture.name={"joint1"};
+  g.whole_body_references[0].posture.position={.2};
+  g.whole_body_references[1].posture.position={.5};
+  auto h=send(g);ASSERT_TRUE(h);
+  auto result=client->async_get_result(h);ASSERT_TRUE(wait(result));
+  EXPECT_EQ(result.get().result->reason,MotionStatus::INVALID_GOAL);
+  reference->preSolverRun(10,11,ocs2::vector_t::Zero(9));EXPECT_FALSE(reference->wholeBodyReference()->solver);
+  g.whole_body_references[0].posture.position={0.};
+  h=send(g);ASSERT_TRUE(h);reference->preSolverRun(10,11,ocs2::vector_t::Zero(9));
+  const auto body=reference->wholeBodyReference()->solver;ASSERT_TRUE(body);
+  EXPECT_TRUE(body->caller_timed);
+  EXPECT_DOUBLE_EQ(body->times.front(),10.);
+  EXPECT_DOUBLE_EQ(body->times.back(),10.37);
+  EXPECT_NEAR(body->sample(10.185)[3],.25,1e-10);
+  EXPECT_DOUBLE_EQ(wrapped->getTargetTrajectories().timeTrajectory.back(),body->times.back());
 }
 TEST_F(TimedReferenceTest, RejectsInvalidTimesFramesAndAmbiguousScalingBeforeOwnership) {
   const double nan = std::numeric_limits<double>::quiet_NaN();

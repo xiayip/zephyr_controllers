@@ -47,26 +47,43 @@ struct MotionRuntime {
   // The non-RT profile coordinator gates output during reference/profile handoff.
   std::atomic_bool profile_output_allowed{false};
   std::atomic<uint64_t> activation_epoch{0}, stopped_epoch{0};
+  std::atomic<int64_t> activated_ns{0};
   // Updated only after a valid stream reference commit; checked on the control clock.
   std::atomic_bool stream_enabled{false};
   std::atomic<int64_t> stream_received_ns{0};
+  std::atomic<int64_t> stream_expired_age_ns{0};
   int64_t stream_timeout_ns{100000000}; // initialization-only
-  bool stream_mode{false}; // initialization-only
-  bool streamExpired(int64_t now) const {
+  std::atomic_bool stream_mode{false}; // changed only at activation
+  bool streamExpired(int64_t now) {
     if (!stream_enabled.load()) return false;
     const auto received = stream_received_ns.load();
     // update() samples its clock before this atomic load. A callback can
     // publish a newer receipt in between; that message is fresh, not expired.
     // Both timestamps are internal steady-clock values, not remote stamps.
-    return received <= 0 || (now > received && now-received > stream_timeout_ns);
+    const bool expired = received <= 0 || (now > received && now-received > stream_timeout_ns);
+    if (expired) stream_expired_age_ns.store(received > 0 ? now-received : -1);
+    return expired;
   }
   void activate() {
     stream_enabled.store(false);
     stream_received_ns.store(0);
+    stream_expired_age_ns.store(0);
+    activated_ns.store(motionSteadyNs());
     activation_epoch.fetch_add(1);
     active.store(true);
   }
   bool stopRequested() const { return stop_request.load() != stop_release.load(); }
+  bool canReconfigure() const {
+    const auto epoch = activation_epoch.load();
+    if (active.load() || stream_enabled.load() || stopRequested() || stopped_epoch.load() != epoch)
+      return false;
+    if (epoch == 0) return true; // Configured but never owned any command interfaces.
+    const auto sample = samples.read();
+    // Inactive controllers no longer update feedback. Inspect the final RT result,
+    // not the wall-clock age of the status publisher's retired sample.
+    return sample.activation_epoch == epoch && sample.valid &&
+        (sample.reason == MotionStatus::NONE || sample.reason == MotionStatus::TIMED_OUT);
+  }
   // Input ownership is independent of the selected joint output algorithm.
   bool streamOutputAllowed() const {
     return !stream_mode || (stream_enabled.load() && !stopRequested());

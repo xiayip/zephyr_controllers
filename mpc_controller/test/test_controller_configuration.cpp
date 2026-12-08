@@ -21,6 +21,7 @@ TEST_F(ConfigurationTest, DefaultsPreserveStandardInputsOutputAndProfiles) {
   EXPECT_FALSE(config.streaming());
   EXPECT_FALSE(config.boundedPosition());
   EXPECT_TRUE(config.allow_profile_updates);
+  EXPECT_DOUBLE_EQ(config.position_limit_tolerance,0.);
   EXPECT_NO_THROW(config.validateModel(true, true, 10, 6));
 }
 TEST_F(ConfigurationTest, InputAndOutputPoliciesAreIndependent) {
@@ -48,7 +49,9 @@ TEST_F(ConfigurationTest, InvalidAndObsoleteOverridesFailInsteadOfSelectingDefau
        {{"stream.command_timeout", 0.0}}, {{"stream.command_timeout", 1e100}},
        {{"stream.command_timeout", std::numeric_limits<double>::quiet_NaN()}},
        {{"stream.target_topic", ""}}, {{"output_policy.mode", "bounded_position"}},
-       {{"output_policy.reference_response_time", -0.1}}}) {
+       {{"output_policy.reference_response_time", -0.1}},
+       {{"output_policy.position_limit_tolerance", -0.001}},
+       {{"output_policy.position_limit_tolerance", std::numeric_limits<double>::quiet_NaN()}}}) {
     EXPECT_THROW({ ControllerConfiguration config(node(overrides)); }, std::invalid_argument);
   }
 }
@@ -59,6 +62,7 @@ TEST_F(ConfigurationTest, AllPolicyParametersAreFrozenIncludingPredeclaredOverri
     for (const auto& change : std::vector<rclcpp::Parameter>{
          {"reference_input.mode", "standard"}, {"output_policy.mode", "bounded_position"},
          {"stream.command_timeout", 0.5}, {"stream.target_topic", "/other"},
+         {"output_policy.position_limit_tolerance", .003},
          {"motion_profile.allow_updates", false}})
       EXPECT_FALSE(n->set_parameter(change).successful) << change.get_name();
     EXPECT_TRUE(n->set_parameter({"reference_input.mode", "pose_stream"}).successful);

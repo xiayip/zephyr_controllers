@@ -418,11 +418,15 @@ TCP 参考轨迹生成、Twist 积分和目标发布只在非实时回调执行�
 | `cached_ob_state`、`hardware_latency` | 仅接受 `false`、`0.0`；迁移检查参数，不支持在线启用旧功能 |
 | `policy_max_age` | 默认 `0.5` 秒，策略 ROS 时间年龄和接收后的单调时钟年龄上限；初始化读取 |
 | `collision_check_timeout` | 默认 `0.25` 秒，碰撞检查所用观测的最大年龄；初始化读取，须覆盖至少两个检查周期 |
+| `collision_distance_cache` | 默认 `false`，初始化读取。适用于 OCS2 启用预计算的自碰撞代价；可证明所有碰撞对仍在激活距离之外时跳过零代价的网格查询，近场继续求原代价及导数。在线碰撞监控仍使用实测和命令位置计算距离。 |
 | `mock_debug_enabled` | 默认 `false`，仅 mock 配置设为 `true`，初始化后不可切换；不负责切换硬件插件 |
 | `rt_timing_enabled` | 可在线修改，只接受布尔值 |
 | `traj_record_enabled` | 默认 `false`；仅 mock 调试配置允许在线启用，普通/真机配置拒绝启用 |
 | `traj_record_dir` | 非空字符串；更换目录前先停止记录，下次开启记录时使用新目录 |
 | 模型/接口、底盘话题与坐标系、底盘限速/死区、线程配置、MPC/DDS 频率、预测显示开关、观测缓存与未来采样配置 | 只在初始化读取；在线更改会返回失败，修改 YAML/launch 后须重新加载控制器 |
+
+出现 `POLICY_FAILED` 时，先看控制器日志中的 `MPC policy rejected`。它列出具体失败条件、出错的轨迹点（如适用）、三个数组的长度和采样时间窗。
+`start_age_ms` 从求解所用观测的 ROS 时间算起，`receipt_age_ms` 从控制循环接纳该策略的单调时钟时间算起。两者分别与 `max_age_ms` 比较。
 
 动态设置在整批参数通过所有校验后才应用；拒绝的参数批次不会修改本包内部配置。
 `movel_*` 速度、加速度、jerk、采样间隔和时长在初始化时读取，在线更改会明确拒绝。
@@ -751,7 +755,7 @@ RViz 节点可配置以下参数（不改变机器人端配置）：
   MPC 按指定时序插值跟踪，不重新生成曲线、不缩放速度；`speed_scale` 必须为 1。
   全路径使用相同 TF 坐标系和查询时间，转换只取一次刚体变换。起点与当前实测 TCP
   相差超过 5 mm 或 0.03 rad 时拒绝，不自动补一段未指定的接近动作。
-  当前只支持 TCP 参考，不接受 `whole_body_references`；原有全身接口仍使用 POSE / CONTINUOUS_PATH。
+  支持与 TCP 采样一一对应的可选 `whole_body_references`，共享调用方时间戳；详见全身参考章节。
 
 抓放等任务的速度、方向限速和到位窗口由上层负责。控制器不推断下降或放置阶段。
 `arrival_axis` 为零时沿用球形位置容差；设为控制器参考坐标系下的单位向量时，
@@ -880,7 +884,7 @@ MPC 的状态输入、控制指令、几何误差或速度阈值，也不使用�
 **Action 新增了字段，DDS 消息定义有变化：机器人、RViz/BT 和发布端必须同步构建
 `zephyr_msgs` 及依赖它的客户端，旧二进制不保证线协议兼容。**
 
-当前支持 `POSE` 的一个参考，或 `CONTINUOUS_PATH` 中与 `waypoints` 一一对应的参考。
+当前支持 `POSE` 的一个参考，或 `CONTINUOUS_PATH` / `TIMED_PATH` 中与 `waypoints` 一一对应的参考。
 此扩展暂不接受 `PATH` / `RELATIVE`；这两种原有 TCP-only 模式仍可正常使用。
 
 每个 `zephyr_msgs/WholeBodyReference` 包含：
@@ -903,13 +907,18 @@ posture 默认只作为软偏好，不要求逐关节精确到位；TCP 误差�
 权重是加权折中，不是严格优先级，也不是碰撞或可达性保证。当前实现的是底盘**点参考加到位容差**，
 不是“区域内部零代价”的区域约束；不一致的 TCP/底盘/姿态输入可能无法满足完成条件。
 
-参考从同一实测 TCP／整机状态快照开始。TCP 与全身参考共用全局五次时间进度，
+`POSE` / `CONTINUOUS_PATH` 参考从同一实测 TCP／整机状态快照开始。TCP 与全身参考共用全局五次时间进度，
 底盘／关节使用保形 C1 插值，单调经过的中间点不强制停止；反向或极值处允许减速。
 `whole_body_max_joint_velocity` 是名义关节参考速度上限（初始化参数，默认 0.2 rad/s；Z2 mock 0.8）。
 底盘参考速度使用 `base_max_linear_speed` / `base_max_angular_speed`，乘以 `speed_scale`；
 旧配置若将输出限速设为 0，新底盘参考分别采用保守的 0.1 m/s / 0.2 rad/s；不改变旧输出语义。
 必要时整条 TCP 与全身参考一起延长，保持关键帧同时到达。它不保证全身加速度／jerk 有界，
 也不表示实际运动严格按参考时刻到达。全身扩展的总参考时长上限为 1 小时。
+
+`TIMED_PATH` 则保留调用方的 `time_from_start`，TCP 与可选全身参考共用相同采样时刻，
+全身状态在相邻样本间线性插值，不使用上述五次进度或参考限速重新定时。启用权重的
+首个状态必须与实测值相差不超过 0.01（位置 m、关节/yaw rad），yaw 取最短角差。
+任务层负责生成速度、加速度和 jerk 合适的剪影；控制器现有输出限幅、反馈、策略时效和碰撞保护仍生效。
 
 完整参考在 executor 构造，TCP 和全身快照在同一求解边界交换，整个 solve 内不可变。
 停止、重置、profile hold 或新 TCP-only 目标会清除旧的全身代价；启用可选夹爪时重建闭合度保持代价，
@@ -1051,6 +1060,13 @@ The newest accepted pose is committed immediately, without the standard stamped
 pose interpolation. The frame must equal the controller reference frame; zero,
 stale, malformed and out-of-order stamps are rejected.
 
+Motion Actions, stream intake, enable/stop services, motion-profile admission and status publication share
+one mutually-exclusive callback group on a dedicated executor thread. They remain
+serialized with each other, while unrelated controller-manager callbacks cannot
+delay a healthy source past the stream watchdog. Reference updates keep their
+existing synchronization with the solver. The executor is joined before its
+callbacks and endpoints are destroyed.
+
 - Enable succeeds only with a fresh current-activation policy/feedback and a fresh
   target near the measured pose. `stream.start_translation` defaults to 0.01 m;
   `stream.start_rotation` defaults to 0.05 rad. Source session checks remain external.
@@ -1062,6 +1078,8 @@ stale, malformed and out-of-order stamps are rejected.
   independently of ROS callbacks. Expiry latches `TIMED_OUT`; new samples do not
   resume the previous stream. `~/stop` closes the gate. Lifecycle activation clears
   the stream and requires a new handshake. `stream.max_message_age` defaults to 0.1 s.
+  Timeout diagnostics retain the gap measured at the fault separately from the
+  latest accepted-target age, which a late in-flight callback can refresh.
 - Input gating applies to both output policies and to all owned arm/base/gripper
   commands. A lifecycle `active` state alone is not readiness.
 
@@ -1074,6 +1092,13 @@ one finite positive value per arm joint. The limiter enforces these command
 bounds and rejects joint-position violations or command/feedback error above
 `output_policy.max_tracking_error` (default 0.15 rad).
 
+`output_policy.position_limit_tolerance` defaults to zero. A device configuration
+may allow small measured/initial-rollout deviations at a model bound. Targets
+within this allowance are projected into the original URDF range. A command
+starting outside may only stay or move inward, under the same velocity,
+acceleration and tracking checks; measurements and collision geometry are not
+clamped. Larger deviations still fail. This does not widen the commanded range.
+
 `output_policy.reference_response_time` (default 0.01 s) smooths policy handoffs.
 Velocity sent downstream is the derivative of the position actually sent, after
 velocity, acceleration and braking limits. Each solve still starts from measured
@@ -1082,7 +1107,7 @@ the physical position servo. Emergency holds override acceleration limits; no
 jerk guarantee is made. Cleanup after interface release clears internal velocity
 without inventing a measured pose or confirming an unacknowledged stop.
 
-The output algorithm and regression plant are unchanged from the tested baseline:
+Within model bounds, nominal tracking retains the tested regression plant:
 a second-order position servo, velocity feedforward, delayed replans and 0–60 ms
 command delays. This simplified plant is not identified six-axis hardware dynamics;
 passing it does not establish real-arm stability. TCP feedback and observation
@@ -1090,12 +1115,13 @@ publications retain nonblocking realtime publisher handoffs.
 
 ### Z2 application configuration and migration
 
-Z2 bringup loads `config/mpc_teleop.yaml` for `teleop_backend:=mpc`. It selects
+Z2 bringup loads the common `config/mpc_arm.yaml` model and external
+`config/mpc_teleop.yaml` parameters. Together they select
 `pose_stream`, `bounded_position` and `motion_profile.allow_updates: false`, and
 supplies joint limits from the shared `config/teleop.yaml`. This external profile
 keeps the deployed `~/teleop_target` and `~/enable_teleop` endpoint names, so the
 pose adapter, behavior trees and mode manager keep their existing interfaces.
-Servo compatibility remains in the external adapter.
+The external adapter handles a fixed transform from its anchor frame to the controller TCP.
 
 The former `teleop.*` controller parameters now fail initialization with a migration
 message, rather than silently selecting an ungated default:
@@ -1106,6 +1132,80 @@ message, rather than silently selecting an ungated default:
 | `teleop.command_timeout`, `max_message_age`, `start_translation`, `start_rotation` | Same suffix under `stream.*`. |
 | `teleop.max_velocity`, `max_acceleration`, `max_tracking_error`, `reference_response_time` | Same suffix under `output_policy.*`. |
 
-All settings in these four namespaces are frozen after initialization, including
-predeclared overrides. Reload the controller to change them. This remains kinematic
-MPC; configuration does not add torque/force control or enable collision checking.
+### Inactive runtime parameter updates
+
+One controller instance can serve different external clients without unload/load.
+Use `/mpc_controller/set_parameters_atomically` for related updates; individual
+`ros2 param set` commands are also accepted while inactive. Changes are validated
+as a complete candidate and installed on the next activation, before any solver
+or output worker starts. Invalid batches leave the previous configuration intact.
+Active motions and unconfirmed stops reject updates.
+
+Supported runtime parameters are `reference_input.mode` (`standard` / `pose_stream`),
+`future_time_offset`, `collision_check.enabled`, `output_policy.max_velocity`,
+`output_policy.max_acceleration`, `output_policy.max_tracking_error`,
+`output_policy.reference_response_time`, `output_policy.position_limit_tolerance`
+and `solver_config_file`.
+The latter is a complete OCS2 solver settings file with exactly the sections
+`ddp`, `rollout`, `mpc`, `inputCost`, `endEffector`, `finalEndEffector`.
+It updates solver workspaces/weights without rebuilding the robot model or generated
+libraries. Empty selects the original task-file solver settings. Collision checking
+can only be enabled if collision geometry was loaded at initialization.
+
+URDF, model dimensions, TCP, hardware interfaces, input endpoint names and output
+policy type remain initialization-only. `task_config_file` optionally selects an
+explicit initial model/task `.info` path; its default remains
+`<task_config_package>/config/ocs2/<info_file_name>.info`. The controller contains
+no task names. Z2 keeps task parameter sets in its external profile manager.
+Public standard and gated stream subscriptions persist; only the selected input
+mode can drive the reference, and activation resets old references and stream gates.
+
+The configured stream-enable service accepts `false` in either input mode, so
+recovery after a failed finite-motion preparation can confirm a stop before
+handoff. It requires the same control-loop hold acknowledgement and fresh
+standstill feedback (or confirmed lifecycle hold while inactive). This does not
+clear controller faults; `true` remains exclusive to `pose_stream`.
+
+`~/can_reconfigure` (`std_srvs/Trigger`) is a read-only lifecycle check. It succeeds
+without an active owner or pending stop, after the final hold is confirmed and the
+last control-loop feedback is valid and free of controller faults. Healthy input
+timeout may use the ordinary exit path. Inactive controllers do not produce new RT
+samples, so their age alone is not a new fault; the external handoff still verifies
+fresh measured joints and idle JTC ownership before activation.
+
+### Independently measured collision joints
+
+`collision_check.observed_joints` (default empty) retains externally driven
+joints in collision kinematics without adding solver inputs or command
+interfaces. Set independent joint names; URDF mimic dependents are expanded
+automatically. Configure named `selfCollision.collisionLinkPairs` using the
+actual robot links. The original controlled model and dynamics are retained.
+
+At configuration time, closed, consistently wound convex meshes are represented
+as equivalent Coal convex shapes for faster distance queries. The conversion
+welds duplicate STL vertices and checks connectivity, edge closure and supporting
+planes (0.1 micrometre numerical tolerance); it does not compute a new convex
+hull. Concave, open and large meshes retain their BVHs.
+
+Monitoring queries this geometry with the configured minimum-distance margin. The optional collision-cost cache uses conservative distance bounds
+outside the activation margin; inside it, each nearby pair gets an exact distance
+and gradient. Distant pairs saturate at the matching penalty's zero-cost threshold,
+so one nearby pair does not trigger exact searches for all others. Neither path
+introduces a fixed sweep link or changes the collision surface.
+A local bounding-box prepass can certify separation; inconclusive bounds fall
+back to the original meshes, including holes and concave parts. These temporary
+query bounds follow their joints and never become URDF links or collision assets.
+
+`collision_check.joint_state_topic` defaults to `/joint_states` and
+`collision_check.joint_state_timeout` to 0.25 s. Partial messages update only
+joints they contain. Every configured joint needs finite, fresh position
+feedback, checked against both message and steady receipt time. Collision
+monitoring blocks motion on missing or stale data. All three parameters are
+initialization-only; the existing runtime collision enable remains supported.
+
+Each solve latches one immutable feedback snapshot for consistent cost values
+and derivatives. Collision FK, gradients, distance-cache invalidation and
+online measured/commanded-state checks use those joints and mimic transforms.
+Observed joints are held at their latest measured positions over one prediction
+horizon; their future trajectory is not predicted. Empty observed-joint lists
+retain the original collision behavior.

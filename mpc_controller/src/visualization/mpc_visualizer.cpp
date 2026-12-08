@@ -92,7 +92,8 @@ using namespace ocs2;
                     throw std::runtime_error("Self-collision monitoring is enabled but no collision pairs are configured");
                 const scalar_t activationDistance = config_.self_collision_activation_distance;
                 geometry_visualization_ = std::make_unique<GeometryInterfaceVisualization>(
-                    pinocchio_interface_, std::move(*geometry_opt), config_.base_frame, activationDistance);
+                    config_.collision_model ? *config_.collision_model : pinocchio_interface_,
+                    std::move(*geometry_opt), config_.base_frame, activationDistance);
                 RCLCPP_INFO(node_->get_logger(),
                             "Self-collision visualization initialized (activation distance: %.3f m)", activationDistance);
             }
@@ -322,7 +323,7 @@ using namespace ocs2;
         {
             return false;
         }
-        const auto& model = pinocchio_interface_.getModel();
+        const auto& model = config_.collision_model ? config_.collision_model->getModel() : pinocchio_interface_.getModel();
         if (static_cast<size_t>(state.size()) != static_cast<size_t>(model.nq))
         {
             RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,

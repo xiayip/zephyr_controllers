@@ -15,11 +15,9 @@ namespace zephyr::mpc::runtime {
 
 struct MpcExecutionParams {
   double mpc_period_sec{0.05};
-  int thread_sleep_ms{2};
 };
 
-/** Mirrors previous StateOCS2 logic: mpc_frequency from param, clamp, min 10
- * Hz, thread sleep 2x controller period. */
+/** Clamp the requested solve rate to the supported control cadence. */
 inline MpcExecutionParams
 computeMpcExecutionParams(const double controller_frequency_hz,
                           const int mpc_frequency_param,
@@ -62,14 +60,6 @@ computeMpcExecutionParams(const double controller_frequency_hz,
   }
 
   out.mpc_period_sec = 1.0 / mpc_frequency;
-  out.thread_sleep_ms =
-      static_cast<int>(2.0 / controller_frequency_hz * 1000.0);
-
-  RCLCPP_INFO(
-      logger,
-      "Thread sleep duration: %d ms (based on controller frequency: %.1f Hz)",
-      out.thread_sleep_ms, controller_frequency_hz);
-
   return out;
 }
 

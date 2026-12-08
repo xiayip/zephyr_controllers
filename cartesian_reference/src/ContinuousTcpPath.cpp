@@ -34,6 +34,13 @@ double segmentDistance(const Eigen::Vector3d& p, const Eigen::Vector3d& a,
 SampledTcpPath makeContinuousTcpPath(const std::vector<Eigen::VectorXd>& poses,
                                     const TcpPathLimits& l, double minimum_duration,
                                     const std::vector<double>& progress_steps) {
+  return makeContinuousTcpPath(poses, l, minimum_duration, progress_steps, 0.0);
+}
+
+SampledTcpPath makeContinuousTcpPath(const std::vector<Eigen::VectorXd>& poses,
+                                    const TcpPathLimits& l, double minimum_duration,
+                                    const std::vector<double>& progress_steps, double time_origin) {
+  if (!std::isfinite(time_origin)) throw std::invalid_argument("Nonfinite path time origin");
   if (poses.size() < 2 || poses.size() > 1001)
     throw std::invalid_argument("Continuous path needs start + 1..1000 poses");
   if (!progress_steps.empty()) {
@@ -87,7 +94,11 @@ SampledTcpPath makeContinuousTcpPath(const std::vector<Eigen::VectorXd>& poses,
   if (points.size() == 1) {
     Eigen::VectorXd hold = poses.front();
     hold.tail<4>().normalize();
-    return {{0.0, std::max(l.sample_interval, minimum_duration)}, {hold, hold}, {}};
+    const double duration = std::max(l.sample_interval, minimum_duration);
+    const double end = time_origin + duration;
+    if (!std::isfinite(end) || end <= time_origin)
+      throw std::invalid_argument("Continuous hold has no representable duration");
+    return {{0.0, duration}, {hold, hold}, {}};
   }
   if (!std::isfinite(knots.back())) throw std::invalid_argument("Continuous path overflow");
   const double length = knots.back();
@@ -183,22 +194,33 @@ SampledTcpPath makeContinuousTcpPath(const std::vector<Eigen::VectorXd>& poses,
     throw std::invalid_argument("Continuous path exceeds sampling budget");
 
   const size_t count = static_cast<size_t>(std::ceil(duration / l.sample_interval));
-  std::vector<double> times;
-  times.reserve(count + n + 1);
-  for (size_t i = 0; i <= count; ++i) times.push_back(duration * i / count);
-  for (size_t i = 1; i + 1 < n; ++i) times.push_back(duration * inverseSmooth(knots[i]));
-  std::sort(times.begin(), times.end());
-  times.erase(std::unique(times.begin(), times.end(), [](double a, double b) {
-    return std::abs(a - b) < 1e-10;
-  }), times.end());
-  SampledTcpPath result;
-  if (!progress_steps.empty())
-    for (double s : knots) result.waypoint_times.push_back(duration * inverseSmooth(s));
-  if (!result.waypoint_times.empty()) {
-    result.waypoint_times.front() = 0;
-    result.waypoint_times.back() = duration;
+  std::vector<double> waypoint_times{0.0};
+  for (size_t i = 1; i + 1 < n; ++i) waypoint_times.push_back(duration * inverseSmooth(knots[i]));
+  waypoint_times.push_back(duration);
+  for (size_t i = 1; i < n; ++i) {
+    const double stamp = time_origin + waypoint_times[i];
+    if (!std::isfinite(stamp) || stamp <= time_origin + waypoint_times[i - 1])
+      throw std::invalid_argument("Distinct continuous waypoints cannot be represented on this clock");
   }
-  result.times = std::move(times);
+
+  SampledTcpPath result;
+  if (!progress_steps.empty()) result.waypoint_times = waypoint_times;
+  auto& times = result.times;
+  times = waypoint_times;
+  times.reserve(count + n);
+  // Keep the exact waypoint sample on either side of a nearly coincident grid point.
+  // Adding a ROS epoch to double seconds is less precise than relative time.
+  for (size_t i = 1; i < count; ++i) {
+    const double t = duration * i / count;
+    const auto next = std::lower_bound(waypoint_times.begin(), waypoint_times.end(), t);
+    const auto coincides = [=](double knot) {
+      return time_origin + knot == time_origin + t || std::abs(knot - t) < 1e-10;
+    };
+    if (next != waypoint_times.end() && coincides(*next)) continue;
+    if (next != waypoint_times.begin() && coincides(next[-1])) continue;
+    times.push_back(t);
+  }
+  std::sort(times.begin(), times.end());
   result.poses.reserve(result.times.size());
   for (double t : result.times) {
     const double s = std::clamp(smooth(t / duration), 0.0, 1.0);

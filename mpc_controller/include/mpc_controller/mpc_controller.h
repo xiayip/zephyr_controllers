@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <semaphore.h>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -48,7 +49,7 @@ private:
     bool initialized_{false}; // controller thread only
     bool reference_reset_requested_{false}; // Wait for non-RT reference reset before starting MPC.
     double period_sec_{0.02};
-    int sleep_ms_{2};
+    sem_t work_available_;
     rclcpp::Time last_request_time_{0, 0, RCL_ROS_TIME};
 };
 
@@ -57,7 +58,7 @@ private:
     {
     public:
         mpc_controller() = default;
-        ~mpc_controller() override = default;
+        ~mpc_controller() override;
 
         controller_interface::CallbackReturn on_init() override;
         controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State& previous_state) override;

@@ -2,6 +2,37 @@
 #include <mpc_controller/control/JointPositionLimiter.h>
 #include <deque>
 using zephyr::mpc::JointPositionLimiter;
+TEST(JointPositionLimiter, NearBoundaryStartConvergesInwardWithoutACommandJump) {
+  JointPositionLimiter limits;
+  limits.configure({1.,1.},{2.,2.},{0.,-2.},{2.,2.},.15,.01,.003);
+  limits.reset({-.00115,2.00115});  // Recorded Sleep J2 deviation, plus the upper-bound mirror.
+  for (int i=0;i<1000;++i) {
+    const auto q=limits.position, v=limits.speed;
+    // A policy initialized from real feedback may still lie outside the bound.
+    ASSERT_TRUE(limits.stepPosition(q,{-.00115,2.00115},.005));
+    EXPECT_GE(limits.position[0],q[0]); EXPECT_LE(limits.position[0],0.);
+    EXPECT_LE(limits.position[1],q[1]); EXPECT_GE(limits.position[1],2.);
+    for (size_t j=0;j<2;++j) {
+      EXPECT_LE(std::abs(limits.speed[j]-v[j]),.01+1e-12);
+      EXPECT_NEAR(limits.position[j]-q[j],limits.speed[j]*.005,1e-12);
+    }
+  }
+  EXPECT_NEAR(limits.position[0],0.,1e-12); EXPECT_NEAR(limits.position[1],2.,1e-12);
+}
+TEST(JointPositionLimiter, BoundaryToleranceNeverWidensCommandRangeOrBypassesFaults) {
+  JointPositionLimiter limits;
+  limits.configure({1.},{2.},{0.},{2.},.15,.01,.003); limits.reset({0.});
+  EXPECT_TRUE(limits.stepPosition({-.00115},{-.0029},.005));
+  EXPECT_DOUBLE_EQ(limits.position[0],0.); EXPECT_DOUBLE_EQ(limits.speed[0],0.);
+  for (const auto measured : {-.0031,2.0031,static_cast<double>(NAN),.3})
+    EXPECT_FALSE(limits.stepPosition({measured},{0.},.005));
+  for (const auto target : {-.0031,2.0031,static_cast<double>(NAN)})
+    EXPECT_FALSE(limits.stepPosition({0.},{target},.005));
+  EXPECT_FALSE(limits.stepPosition({0.},{0.},.1));
+  EXPECT_DOUBLE_EQ(limits.position[0],0.);
+  EXPECT_THROW(limits.configure({1.},{2.},{0.},{2.},.15,.01,-.001),std::invalid_argument);
+  EXPECT_THROW(limits.configure({1.},{2.},{0.},{2.},.15,.01,NAN),std::invalid_argument);
+}
 TEST(JointPositionLimiter, TrackingFeedbackAndPeriodCannotBeBypassed) {
   JointPositionLimiter limits; limits.configure({1.0},{2.0},{-2.0},{2.0},0.15); limits.reset({0.0});
   EXPECT_FALSE(limits.stepPosition({0.3},{0.1},0.005));

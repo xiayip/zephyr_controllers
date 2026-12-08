@@ -6,7 +6,8 @@
 #include <ocs2_core/cost/StateCost.h>
 
 namespace zephyr::mpc {
-/** Immutable, C1, shape-preserving state preference on the TCP's time axis.
+/** Immutable state preference on the TCP's time axis.
+ * Internally timed paths are C1; caller-timed samples use linear interpolation.
  * Only yaw wraps; bounded arm joints must never take a modulo-2pi shortcut.
  * Weights and active state indices are constant for one finite motion.
  */
@@ -15,6 +16,7 @@ struct WholeBodyTrajectory {
   ocs2::vector_array_t states, slopes;
   ocs2::vector_t weights;
   int yaw_index{-1};
+  bool caller_timed{false};
   ocs2::vector_t sample(double time) const;
   void stretch(double factor);
 };
@@ -26,6 +28,12 @@ std::shared_ptr<WholeBodyTrajectory> makeWholeBodyTrajectory(
     const std::vector<double>& times, ocs2::vector_array_t states,
     const ocs2::vector_t& weights, int yaw_index,
     const ocs2::vector_t& velocity_limits);
+
+// Optional state preference on exactly the caller's TIMED_PATH time axis.
+// Linear between supplied samples, no additional smoothing or retiming.
+std::shared_ptr<WholeBodyTrajectory> makeTimedWholeBodyTrajectory(
+    const std::vector<double>& times, ocs2::vector_array_t states,
+    const ocs2::vector_t& weights, int yaw_index);
 
 /** Set only at preSolverRun, after workers from the previous solve have joined.
  * All cloned costs share the same immutable snapshot for the entire solve.

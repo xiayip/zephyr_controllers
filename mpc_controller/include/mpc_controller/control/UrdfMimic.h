@@ -14,8 +14,8 @@ struct MimicRelation {
 };
 std::vector<MimicRelation> readMimicRelations(const std::string& xml);
 
-// Display/FK model only. Ordinary joints, no native Pinocchio mimic support and
-// no injection into OCS2. The optimizer retains its upstream independent model.
+// Geometry/FK model with ordinary joints; coupling is expanded explicitly.
+// The optimizer retains its upstream independent state/input model.
 ocs2::PinocchioInterface makeMimicGeometry(const std::string& xml, bool mobile,
     const std::vector<std::string>& fixed_joints);
 struct ConfigurationExpansion {

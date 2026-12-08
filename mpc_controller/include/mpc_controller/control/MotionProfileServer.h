@@ -20,7 +20,8 @@ class MotionProfileServer {
   MotionProfileServer(const rclcpp_lifecycle::LifecycleNode::SharedPtr& node,
                       std::shared_ptr<TcpReferenceManager> reference,
                       std::shared_ptr<RuntimeMotionProfile> profile,
-                      std::shared_ptr<MotionRuntime> runtime);
+                      std::shared_ptr<MotionRuntime> runtime,
+                      rclcpp::CallbackGroup::SharedPtr callback_group = nullptr);
  private:
   using SetProfile = zephyr_msgs::srv::SetMotionProfile;
   using ProfileStatus = zephyr_msgs::msg::MotionProfileStatus;

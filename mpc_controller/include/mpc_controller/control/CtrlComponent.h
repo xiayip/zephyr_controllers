@@ -29,6 +29,7 @@
 #include <mpc_controller/control/TcpTrajectoryRecorder.h>
 #include <mpc_controller/control/Gripper.h>
 #include <mpc_controller/control/UrdfMimic.h>
+#include <mpc_controller/control/ObservedCollision.h>
 #include <ocs2_core/Types.h>
 #include <ocs2_mobile_manipulator/MobileManipulatorInterface.h>
 #include <ocs2_mpc/MPC_BASE.h>
@@ -65,6 +66,9 @@ namespace zephyr::mpc {
                                std::shared_ptr<MotionRuntime> motion_runtime = nullptr,
                                GripperConfig gripper = {});
         ~CtrlComponent();
+        // Lifecycle-only: install a validated parameter batch before any worker starts.
+        void applyPendingRuntimeConfiguration();
+        void allowRuntimeConfiguration();
 
         /** Commit only complete, finite feedback. False means hold outputs this cycle. */
         bool updateObservation(const rclcpp::Time& time);
@@ -151,6 +155,19 @@ namespace zephyr::mpc {
         SystemObservation observation_;
 
     private:
+        struct RuntimeConfiguration;
+        std::shared_ptr<RuntimeConfiguration> prepareRuntimeConfiguration(
+            const std::vector<rclcpp::Parameter>& changes);
+        std::mutex runtime_config_mutex_;
+        bool runtime_updates_allowed_{true};
+        std::shared_ptr<RuntimeConfiguration> prepared_configuration_, pending_configuration_;
+        std::unique_ptr<ocs2::OptimalControlProblem> problem_template_;
+        bool collision_check_enabled_{false};
+        std::unique_ptr<ObservedCollisionModel> observed_collision_model_;
+        std::unique_ptr<CollisionProximity> observed_collision_monitor_;
+        std::optional<ocs2::PinocchioGeometryInterface> observed_collision_geometry_;
+        std::shared_ptr<CollisionJointFeedback> collision_joint_feedback_;
+        rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr collision_joint_subscription_;
         bool holdJointPositions() const;
         void receiveBaseOdometry(const nav_msgs::msg::Odometry& odometry);
         bool publishMobileBaseCommand(const geometry_msgs::msg::Twist& command) const;
@@ -212,6 +229,7 @@ namespace zephyr::mpc {
             int64_t observed_at_us{0};
             /** Command-overlay q for FCL + collision markers (obs base + last_sent joints). */
             vector_t collision_state;
+            std::shared_ptr<const CollisionJointFeedback::Sample> observed_joints;
             bool has_pred{false};
             double pred_time{0.0};
             vector_t pred_state;

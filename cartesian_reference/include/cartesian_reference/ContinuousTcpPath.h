@@ -33,4 +33,9 @@ SampledTcpPath makeContinuousTcpPath(const std::vector<Eigen::VectorXd>& poses,
                                     const TcpPathLimits& limits,
                                     double minimum_duration = 0.0,
                                     const std::vector<double>& progress_steps = {});
+// Return the same relative path, sampling it on the representable clock at time_origin.
+// Waypoints take precedence over regular samples that round to the same timestamp.
+SampledTcpPath makeContinuousTcpPath(const std::vector<Eigen::VectorXd>& poses,
+                                    const TcpPathLimits& limits, double minimum_duration,
+                                    const std::vector<double>& progress_steps, double time_origin);
 }  // namespace zephyr::reference

@@ -6,6 +6,7 @@
 
 #include "mpc_controller/control/CtrlComponent.h"
 #include "mpc_controller/control/ArmVelocityStep.h"
+#include "ClearanceCost.h"
 #include <fstream>
 #include <sstream>
 
@@ -15,6 +16,9 @@
 
 #include <ocs2_core/misc/LinearInterpolation.h>
 #include <ocs2_core/misc/LoadData.h>
+#include <ocs2_core/misc/LoadStdVectorOfPair.h>
+#include <ocs2_core/soft_constraint/StateSoftConstraint.h>
+#include <ocs2_core/penalties/penalties/ThresholdRelaxedBarrierPenalty.h>
 #include <ocs2_mpc/MPC_MRT_Interface.h>
 #include <ocs2_ros_interfaces/common/RosMsgConversions.h>
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
@@ -31,6 +35,7 @@
 #include <filesystem>
 #include <chrono>
 #include <optional>
+#include <limits>
 
 #include <Eigen/Geometry>
 #include <stdexcept>
@@ -209,7 +214,8 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         const std::string task_config_package = auto_declare("task_config_package", robot_pkg);
         const std::string config_path = ament_index_cpp::get_package_share_directory(task_config_package);
 
-        const std::string task_file = config_path + "/config/ocs2/" + info_file_name + ".info";
+        const std::string task_file = auto_declare("task_config_file",
+            config_path + "/config/ocs2/" + info_file_name + ".info");
         RCLCPP_INFO(node_->get_logger(), "Loading MPC task configuration: %s", task_file.c_str());
         const std::string lib_folder =
             auto_declare("ocs2_library_folder", defaultOcs2LibraryFolder(robot_pkg));
@@ -316,6 +322,37 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
                     if (geometry.names[j] == relation.joint)
                         throw std::runtime_error("Optimized gripper currently requires a TCP independent of mimic fingers");
         }
+        const auto observed_joints = auto_declare("collision_check.observed_joints", std::vector<std::string>{});
+        const auto observed_topic = auto_declare("collision_check.joint_state_topic", std::string("/joint_states"));
+        const auto observed_timeout = auto_declare("collision_check.joint_state_timeout", 0.25);
+        if (!observed_joints.empty()) {
+            if (!interface_->isSelfCollisionEnabled() || observed_topic.empty())
+                throw std::invalid_argument("Observed joints require self-collision geometry and a JointState topic");
+            std::ifstream file(urdf_file); std::stringstream xml; xml << file.rdbuf();
+            std::vector<std::string> fixed;
+            loadData::loadStdVector<std::string>(task_file, "model_information.removeJoints", fixed, false);
+            observed_collision_model_ = std::make_unique<ObservedCollisionModel>(
+                interface_->getPinocchioInterface(), xml.str(), mobile_base_enabled_, fixed, observed_joints);
+            std::vector<std::pair<std::string, std::string>> pairs;
+            std::vector<std::pair<size_t, size_t>> objects;
+            loadData::loadStdVectorOfPair(task_file, "selfCollision.collisionLinkPairs", pairs, false);
+            loadData::loadStdVectorOfPair(task_file, "selfCollision.collisionObjectPairs", objects, false);
+            if (pairs.empty() || !objects.empty())
+                throw std::invalid_argument("Observed collision geometry requires named collision link pairs");
+            observed_collision_geometry_.emplace(observed_collision_model_->pin, pairs);
+            const auto convex_count = accelerateConvexCollisionMeshes(observed_collision_geometry_->getGeometryModel());
+            RCLCPP_INFO(node_->get_logger(), "Collision geometry: %zu validated convex meshes accelerated", convex_count);
+            if (observed_collision_geometry_->getNumCollisionPairs() < pairs.size())
+                throw std::invalid_argument("Observed collision links have missing geometry or duplicate pairs");
+            observed_collision_monitor_ = std::make_unique<CollisionProximity>(
+                *observed_collision_geometry_, interface_->getSelfCollisionMinimumDistance() + 1e-6);
+            collision_joint_feedback_ = std::make_shared<CollisionJointFeedback>(observed_joints, observed_timeout);
+            collision_joint_subscription_ = node_->create_subscription<sensor_msgs::msg::JointState>(
+                observed_topic, rclcpp::SensorDataQoS().keep_last(1),
+                [feedback = collision_joint_feedback_, clock = node_->get_clock()](sensor_msgs::msg::JointState::ConstSharedPtr message) {
+                    feedback->receive(*message, clock->now().seconds(), steadyMicroseconds());
+                });
+        }
         measured_motion_.configure(joint_names_.size(), mobile_base_enabled_, gripper_.enabled());
         if (interface_->isSelfCollisionEnabled() && collision_check_timeout_ < 2.0 * visualization_period_sec_)
             throw std::runtime_error("collision_check_timeout must cover at least two collision worker periods (prediction_publish_hz)");
@@ -359,11 +396,12 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             viz_cfg.visualization_frame = mobile_base_enabled_ ? base_odom_frame : minfo.baseFrame;
             viz_cfg.tcp_ee_frame = minfo.eeFrame;
             viz_cfg.self_collision_enabled = interface_->isSelfCollisionEnabled();
-            if (auto geo = interface_->getPinocchioGeometryInterface())
+            if (auto geo = observed_collision_geometry_ ? std::make_unique<PinocchioGeometryInterface>(*observed_collision_geometry_) : interface_->getPinocchioGeometryInterface())
             {
                 viz_cfg.pinocchio_geometry = std::move(*geo);
                 viz_cfg.self_collision_activation_distance = interface_->getSelfCollisionActivationDistance();
             }
+            if (observed_collision_model_) viz_cfg.collision_model = observed_collision_model_->pin;
             if (gripper_geometry_)
                 viz_cfg.configuration_expansion = mimicExpansion(model, gripper_geometry_->getModel(), gripper_mimic_);
             visualizer_ = std::make_unique<zephyr::mpc_visualization::mpc_visualizer>(
@@ -394,7 +432,7 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         pose_reference_manager_->configureWholeBody(mobile_base_enabled_, controlled_joints,
             model.lowerPositionLimit.tail(controlled_count), model.upperPositionLimit.tail(controlled_count));
         pose_reference_manager_->configureGripper(gripper_);
-        pose_reference_manager_->subscribe(node_);
+        pose_reference_manager_->subscribe(node_, true);
         const auto& configuration = pose_reference_manager_->configuration();
         bounded_position_output_ = configuration.boundedPosition();
         configuration.validateModel(mobile_base_enabled_, gripper_.enabled(), model.nq, joint_names_.size());
@@ -405,13 +443,45 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             position_limiter_.configure(configuration.max_velocity, configuration.max_acceleration,
                 std::vector<double>(lower.data(), lower.data()+lower.size()),
                 std::vector<double>(upper.data(), upper.data()+upper.size()),
-                configuration.max_tracking_error, configuration.reference_response_time);
+                configuration.max_tracking_error, configuration.reference_response_time,
+                configuration.position_limit_tolerance);
             limiter_measured_.resize(joint_names_.size()); limiter_target_.resize(joint_names_.size());
         }
         runtime_profile_ = std::make_shared<RuntimeMotionProfile>(RuntimeProfileConfig{}, base_kinematics);
         pose_reference_manager_->setRuntimeProfile(runtime_profile_);
         // Extend a copy of the upstream problem through public APIs only.
         auto problem = interface_->getOptimalControlProblem();
+        if (observed_collision_model_) {
+            if (!dynamic_cast<MobileManipulatorPreComputation*>(problem.preComputationPtr.get()))
+                throw std::invalid_argument("Observed collision joints require precomputed kinematics");
+            problem.preComputationPtr = std::make_unique<ObservedCollisionPreComputation>(
+                interface_->getPinocchioInterface(), info, *observed_collision_model_, collision_joint_feedback_);
+            boost::property_tree::ptree settings; boost::property_tree::read_info(task_file, settings);
+            auto penalty = std::make_unique<ThresholdRelaxedBarrierPenalty>(ThresholdRelaxedBarrierPenalty::Config{
+                settings.get<double>("selfCollision.mu"), settings.get<double>("selfCollision.delta"),
+                interface_->getSelfCollisionActivationDistance() - interface_->getSelfCollisionMinimumDistance()});
+            problem.stateSoftConstraintPtr->extract("selfCollision");
+            problem.stateSoftConstraintPtr->add("selfCollision", std::make_unique<StateSoftConstraint>(
+                std::make_unique<ObservedCollisionConstraint>(*observed_collision_geometry_,
+                    interface_->getSelfCollisionMinimumDistance(), observed_collision_model_->state_map,
+                    interface_->getSelfCollisionActivationDistance()), std::move(penalty)));
+        }
+        if (auto_declare("collision_distance_cache", false)) {
+            if (!interface_->isSelfCollisionEnabled() ||
+                !dynamic_cast<MobileManipulatorPreComputation*>(problem.preComputationPtr.get()))
+                throw std::runtime_error("Collision distance caching requires precomputed self-collision");
+            auto exact = problem.stateSoftConstraintPtr->extract("selfCollision");
+            problem.stateSoftConstraintPtr->add("selfCollision", std::make_unique<ClearanceCost>(
+                std::move(exact), observed_collision_geometry_ ? *observed_collision_geometry_ : *interface_->getPinocchioGeometryInterface(),
+                interface_->getSelfCollisionActivationDistance()));
+        }
+        problem_template_ = std::make_unique<OptimalControlProblem>(problem);
+        auto_declare("solver_config_file", std::string(""));
+        collision_check_enabled_ = auto_declare("collision_check.enabled", interface_->isSelfCollisionEnabled());
+        if (collision_check_enabled_ && !interface_->isSelfCollisionEnabled())
+            throw std::invalid_argument("collision_check.enabled requires model collision geometry");
+        if (!collision_check_enabled_ && interface_->isSelfCollisionEnabled())
+            problem.stateSoftConstraintPtr->extract("selfCollision");
         decorateProblem(problem, runtime_profile_, mobile_base_enabled_, info.stateDim, info.inputDim);
         problem.stateCostPtr->add("wholeBodyReference",
             std::make_unique<WholeBodyStateCost>(pose_reference_manager_->wholeBodyReference()));
@@ -438,6 +508,11 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         observation_candidate_ = observation_.state;
         measured_observation_ = observation_;
 
+        if (!node_->get_parameter("solver_config_file").as_string().empty()) {
+            pending_configuration_ = prepareRuntimeConfiguration({});
+            applyPendingRuntimeConfiguration();
+            allowRuntimeConfiguration();
+        }
         freezeInitializationParameters();
         parameter_callback_handle_ = node_->add_on_set_parameters_callback(
             [this](const std::vector<rclcpp::Parameter>& parameters) {
@@ -460,14 +535,15 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
                  "kinematics.group", "kinematics.solver", "kinematics.max_iterations",
                  "kinematics.tolerance", "kinematics.damping", "kinematics.timeout", "kinematics.random_restart",
                  "pd_gains", "mpc_frequency", "update_rate",
-                 "cached_ob_state", "hardware_latency", "policy_max_age", "collision_check_timeout", "thread_priority", "cpu_affinity",
+                 "cached_ob_state", "hardware_latency", "policy_max_age", "collision_check_timeout", "collision_distance_cache", "thread_priority", "cpu_affinity",
+                 "collision_check.observed_joints", "collision_check.joint_state_topic", "collision_check.joint_state_timeout",
                  "dds_publish_hz", "robot_name", "mobile_base_enabled", "base_odom_frame",
                  "base_odom_topic", "base_cmd_topic", "base_linear_start_threshold",
                  "base_linear_stop_threshold", "base_angular_start_threshold",
                  "base_angular_stop_threshold", "base_command_profile", "base_max_linear_speed",
                  "base_wheel_base", "base_max_steering_angle", "base_command_deadzone", "base_ackermann_penalty",
                  "base_max_angular_speed", "planning_urdf_path",
-                 "future_time_offset", "task_config_package", "info_file_name", "ocs2_library_folder", "base_frame",
+                 "task_config_file", "task_config_package", "info_file_name", "ocs2_library_folder", "base_frame",
                  "tcp_ee_frame", "mock_debug_enabled", "control_diagnostics_enabled", "prediction_visualization_enabled", "prediction_publish_hz",
                  "prediction_ghost_interval", "prediction_ghost_count", "prediction_max_age",
                  "movel_duration", "movel_sample_interval", "movel_max_linear_velocity",
@@ -487,6 +563,8 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
     rcl_interfaces::msg::SetParametersResult CtrlComponent::on_parameter_change(
         const std::vector<rclcpp::Parameter>& parameters)
     {
+        std::lock_guard<std::mutex> lock(runtime_config_mutex_);
+        prepared_configuration_.reset();
         rcl_interfaces::msg::SetParametersResult result;
         result.successful = true;
 
@@ -535,13 +613,29 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
                 break;
             }
         }
-        // Validation has no side effects: another callback can still reject this batch.
+        if (result.successful && std::any_of(parameters.begin(), parameters.end(),
+                [](const auto& p) { return runtimeControllerParameter(p.get_name()); })) {
+            try {
+                if (!runtime_updates_allowed_ || !motion_runtime_ || !motion_runtime_->canReconfigure())
+                    throw std::invalid_argument("Runtime parameters require an inactive, stopped controller without a fault");
+                prepared_configuration_ = prepareRuntimeConfiguration(parameters);
+            } catch (const std::exception& e) {
+                result.successful = false;
+                result.reason = e.what();
+            }
+        }
+        // Validation builds a candidate; only post-set commits a successful batch.
         return result;
     }
 
     void CtrlComponent::applyParameterChanges(const std::vector<rclcpp::Parameter>& parameters)
     {
-
+        {
+            std::lock_guard<std::mutex> lock(runtime_config_mutex_);
+            if (std::any_of(parameters.begin(), parameters.end(),
+                    [](const auto& p) { return runtimeControllerParameter(p.get_name()); }))
+                pending_configuration_ = std::move(prepared_configuration_);
+        }
         // Apply dir before enabled so a same-batch update uses the new directory.
         std::optional<bool> traj_record_enabled_update;
         for (const auto& param : parameters)
@@ -810,11 +904,25 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         const double future_time = time.seconds() + future_time_offset_ / ctrl_interfaces_.frequency_;
         const double policy_age = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - policy_received_at_).count();
-        if (!policy_valid_ || !usablePolicy(time.seconds(), future_time, policy.timeTrajectory_.front(),
-                                           policy.timeTrajectory_.back(), policy_age, policy_max_age_))
+        const auto& knots = policy.timeTrajectory_;
+        const double missing = std::numeric_limits<double>::quiet_NaN();
+        const double begin = knots.empty() ? missing : knots.front();
+        const double end = knots.empty() ? missing : knots.back();
+        const double now = time.seconds();
+        const auto issue = policy_valid_
+            ? PolicyIssue{policyTimingError(now, future_time, begin, end, policy_age, policy_max_age_)}
+            : checkPolicy(knots, policy.stateTrajectory_, policy.inputTrajectory_,
+                          observation_.state.size(), observation_.input.size());
+        if (issue.reason)
         {
-            RCLCPP_ERROR(node_->get_logger(), "MPC policy invalid, expired, or outside its sampling horizon; resolve before lifecycle reactivation");
             holdLastSentPositions();
+            RCLCPP_ERROR(node_->get_logger(),
+                "MPC policy rejected: %s; knot=%ld counts(time/state/input)=%zu/%zu/%zu "
+                "now=%.9f sample=%.9f begin=%.9f end=%.9f "
+                "start_age_ms=%.3f receipt_age_ms=%.3f remaining_at_sample_ms=%.3f max_age_ms=%.3f",
+                issue.reason, issue.knot, knots.size(), policy.stateTrajectory_.size(),
+                policy.inputTrajectory_.size(), now, future_time, begin, end, 1000.0 * (now - begin),
+                1000.0 * policy_age, 1000.0 * (end - future_time), 1000.0 * policy_max_age_);
             return false;
         }
         {
@@ -876,7 +984,14 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             std::copy_n(measured_observation_.state.data(), joint_names_.size(), limiter_measured_.begin());
             std::copy_n(future_state.data(), joint_names_.size(), limiter_target_.begin());
             if (!position_limiter_.stepPosition(limiter_measured_, limiter_target_, control_period_sec_)) {
-                RCLCPP_ERROR(node_->get_logger(), "Joint tracking/position limit; holding");
+                RCLCPP_ERROR(node_->get_logger(), "Joint tracking/position limit; holding (period=%.6f s)", control_period_sec_);
+                for (size_t i=0; i<joint_names_.size(); ++i)
+                    RCLCPP_ERROR(node_->get_logger(), "%s measured=%.6f sent=%.6f target=%.6f speed=%.6f bounds=[%.6f, %.6f] tolerance=%.6f",
+                        joint_names_[i].c_str(), limiter_measured_[i], position_limiter_.position[i],
+                        limiter_target_[i], position_limiter_.speed[i],
+                        interface_->getPinocchioInterface().getModel().lowerPositionLimit[i],
+                        interface_->getPinocchioInterface().getModel().upperPositionLimit[i],
+                        pose_reference_manager_->configuration().position_limit_tolerance);
                 holdLastSentPositions();
                 return false;
             }
@@ -1088,6 +1203,15 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
 
     void CtrlComponent::advanceMpc()
     {
+        // Do not solve against invented or stale external joint positions.
+        // Each solve (including all line-search evaluations/clones) uses one snapshot.
+        if (collision_joint_feedback_) {
+            // Read the snapshot before reading clocks. A concurrent subscriber
+            // must not make a newer receipt appear to come from the future.
+            const auto sample = collision_joint_feedback_->latest();
+            if (!collision_joint_feedback_->latch(sample, node_->now().seconds(), steadyMicroseconds()) &&
+                collision_check_enabled_) return;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         const auto epoch = visualization_epoch_.load(std::memory_order_acquire);
         mpc_mrt_interface_->advanceMpc();
@@ -1153,7 +1277,7 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         collision_watchdog_.reset();
         // Production has no dynamically enabled recorder. Keep the worker only
         // when configured collision monitoring needs it; never disable that check.
-        if (!mock_debug_enabled_ && !interface_->isSelfCollisionEnabled()) return;
+        if (!mock_debug_enabled_ && !collision_check_enabled_) return;
         visualization_running_.store(true, std::memory_order_release);
         visualization_thread_ = std::thread(&CtrlComponent::visualizationThreadLoop, this);
     }
@@ -1168,14 +1292,20 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
 
     CollisionStatus CtrlComponent::collisionStatus() const
     {
-        if (!interface_->isSelfCollisionEnabled()) return CollisionStatus::Safe;
+        if (!collision_check_enabled_) return CollisionStatus::Safe;
+        if (collision_joint_feedback_) {
+            const auto sample = collision_joint_feedback_->latest();
+            if (!collision_joint_feedback_->fresh(sample, node_->now().seconds(), steadyMicroseconds()))
+                return steadyMicroseconds() - collision_started_us_ < static_cast<int64_t>(collision_check_timeout_ * 1e6)
+                    ? CollisionStatus::Pending : CollisionStatus::Stale;
+        }
         return collision_watchdog_.status(steadyMicroseconds(), collision_started_us_,
             static_cast<int64_t>(collision_check_timeout_ * 1e6));
     }
 
     void CtrlComponent::requestVisualizationUpdate()
     {
-        const bool collision_enabled = interface_ && interface_->isSelfCollisionEnabled();
+        const bool collision_enabled = interface_ && collision_check_enabled_;
         const bool recording_enabled = recorder_.enabled();
         if (!prediction_visualization_enabled_ && !collision_enabled && !recording_enabled)
         {
@@ -1189,6 +1319,7 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         if (collision_enabled)
         {
             snap->collision_state = buildCollisionState();
+            if (collision_joint_feedback_) snap->observed_joints = collision_joint_feedback_->latest();
         }
         snap->has_pred = recording_enabled && pending_viz_has_pred_;
         snap->pred_time = pending_viz_pred_time_;
@@ -1257,16 +1388,33 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             return;
         }
 
-        if (interface_->isSelfCollisionEnabled())
+        if (collision_check_enabled_)
         {
             // Check measured geometry AND commanded geometry. Failure is not
             // clearance, and re-rendering an old snapshot cannot renew its age.
             const auto check = [&](const vector_t& q, bool& collision) {
-                if (!visualizer_->publishSelfCollisionVisualization(q)) return false;
+              try {
+                if (collision_joint_feedback_ && !collision_joint_feedback_->fresh(
+                        snap.observed_joints, node_->now().seconds(), steadyMicroseconds())) return false;
+                const auto geometry_q = observed_collision_model_ ?
+                    observed_collision_model_->configuration(q, snap.observed_joints->positions) : q;
+                if (observed_collision_monitor_) {
+                    auto& pin = observed_collision_model_->pin; // owned by this monitoring worker
+                    pinocchio::forwardKinematics(pin.getModel(), pin.getData(), geometry_q);
+                    const auto bounds = observed_collision_monitor_->lowerBounds(pin);
+                    if (bounds.empty()) return false;
+                    for (double bound : bounds)
+                        collision = collision || bound <= interface_->getSelfCollisionMinimumDistance();
+                    return true;
+                }
+                if (!visualizer_->publishSelfCollisionVisualization(geometry_q)) return false;
                 const auto distance = visualizer_->getLastMinDistance();
                 if (!std::isfinite(distance)) return false;
                 collision = collision || distance <= interface_->getSelfCollisionMinimumDistance();
                 return true;
+              } catch (const std::exception&) {
+                return false;
+              }
             };
             bool collision = false;
             bool valid = check(obs.state, collision);

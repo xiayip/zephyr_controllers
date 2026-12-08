@@ -6,6 +6,8 @@
 
 #include "mpc_controller/mpc_controller.h"
 #include <algorithm>
+#include <cerrno>
+#include <system_error>
 #include <pluginlib/class_list_macros.hpp>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/joint-configuration.hpp>
@@ -120,6 +122,13 @@ namespace zephyr::mpc
         }
         if (gripper_.enabled()) conf.names.push_back(gripper_.joint + "/position");
         return conf;
+    }
+
+    mpc_controller::~mpc_controller()
+    {
+        // The profile server also has callbacks on this executor. Join it before
+        // either coordinator's members are destroyed, including an inactive unload.
+        if (motion_server_) motion_server_->shutdown();
     }
 
     controller_interface::return_type mpc_controller::update(
@@ -275,7 +284,7 @@ namespace zephyr::mpc
             get_node(), ctrl_comp_->pose_reference_manager_, motion_runtime_);
         if (!profile_server_) profile_server_ = std::make_unique<MotionProfileServer>(
             get_node(), ctrl_comp_->pose_reference_manager_, ctrl_comp_->runtime_profile_,
-            motion_runtime_);
+            motion_runtime_, motion_server_->callbackGroup());
         fk_service_ = get_node()->create_service<moveit_msgs::srv::GetPositionFK>("~/compute_fk",
             [this](moveit_msgs::srv::GetPositionFK::Request::SharedPtr request,
                    moveit_msgs::srv::GetPositionFK::Response::SharedPtr response) {
@@ -320,6 +329,8 @@ namespace zephyr::mpc
     controller_interface::CallbackReturn mpc_controller::on_activate(
         const rclcpp_lifecycle::State& /*previous_state*/)
     {
+        ctrl_comp_->applyPendingRuntimeConfiguration();
+        motion_runtime_->stream_mode = ctrl_comp_->pose_reference_manager_->configuration().streaming();
         // clear out vectors in case of restart
         ctrl_interfaces_.clear();
         ctrl_comp_->stopMobileBase();
@@ -423,21 +434,27 @@ namespace zephyr::mpc
     void mpc_controller::stopExecution()
     {
         const auto activation_epoch = motion_runtime_->activation_epoch.load();
+        const bool was_active = motion_runtime_->active.load();
         if (ctrl_comp_)
         {
             ctrl_comp_->pose_reference_manager_->setAcceptingTargets(false);
-            ctrl_comp_->holdLastSentPositions();
+            if (was_active) ctrl_comp_->holdLastSentPositions();
         }
         if (execution_) execution_->stop();
         if (ctrl_comp_)
         {
             ctrl_comp_->stopVisualizationThread();
             ctrl_comp_->pose_reference_manager_->setAcceptingTargets(false);
-            if (ctrl_comp_->holdForDeactivation())
-                motion_runtime_->stopped_epoch.store(activation_epoch);
-            else if (activation_epoch != 0 && motion_runtime_->stopped_epoch.load() != activation_epoch)
-                RCLCPP_ERROR(get_node()->get_logger(),
-                    "Lifecycle hold was not confirmed; pending motion ownership remains locked");
+            // Cleanup/reload of an inactive model owns no interfaces. In particular,
+            // do not publish a base stop over another controller's live /cmd_vel.
+            if (was_active)
+            {
+                if (ctrl_comp_->holdForDeactivation())
+                    motion_runtime_->stopped_epoch.store(activation_epoch);
+                else if (activation_epoch != 0 && motion_runtime_->stopped_epoch.load() != activation_epoch)
+                    RCLCPP_ERROR(get_node()->get_logger(),
+                        "Lifecycle hold was not confirmed; pending motion ownership remains locked");
+            }
         }
         motion_runtime_->stream_enabled.store(false);
         motion_runtime_->active = false;
@@ -448,6 +465,7 @@ namespace zephyr::mpc
         ctrl_comp_->holdLastSentPositions();
         release_interfaces();
         ctrl_interfaces_.clear();
+        ctrl_comp_->allowRuntimeConfiguration();
         return CallbackReturn::SUCCESS;
     }
     controller_interface::CallbackReturn mpc_controller::on_cleanup(const rclcpp_lifecycle::State&)
@@ -477,10 +495,15 @@ MpcExecution::MpcExecution(std::shared_ptr<CtrlComponent> component, double freq
     const auto params = runtime::computeMpcExecutionParams(
         frequency, node->get_parameter("mpc_frequency").as_int(), node->get_logger());
     period_sec_ = params.mpc_period_sec;
-    sleep_ms_ = params.thread_sleep_ms;
     component_->setMpcPeriodSec(period_sec_);
+    if (sem_init(&work_available_, 0, 0) != 0)
+        throw std::system_error(errno, std::generic_category(), "MPC worker semaphore");
 }
-MpcExecution::~MpcExecution() { stop(); }
+MpcExecution::~MpcExecution()
+{
+    stop();
+    sem_destroy(&work_available_);
+}
 void MpcExecution::start()
 {
     stop();
@@ -495,7 +518,10 @@ void MpcExecution::start()
 void MpcExecution::stop()
 {
     running_ = false;
-    if (worker_.joinable()) worker_.join();
+    if (worker_.joinable()) {
+        sem_post(&work_available_);
+        worker_.join();
+    }
     job_ = Job::Idle;
     initialized_ = false;
 }
@@ -511,7 +537,9 @@ bool MpcExecution::hold()
 bool MpcExecution::requestSolve()
 {
     auto expected = Job::Idle;
-    return job_.compare_exchange_strong(expected, Job::Requested, std::memory_order_acq_rel);
+    if (!job_.compare_exchange_strong(expected, Job::Requested, std::memory_order_acq_rel)) return false;
+    sem_post(&work_available_);
+    return true;
 }
 bool MpcExecution::tick(const rclcpp::Time& time)
 {
@@ -547,27 +575,32 @@ bool MpcExecution::tick(const rclcpp::Time& time)
         component_->holdLastSentPositions();
         return true;
     }
-    if ((time - last_request_time_).seconds() >= period_sec_ && requestSolve())
-        last_request_time_ = time;
     if (!component_->evaluatePolicy(time))
     {
         hold();
         failed_.store(true, std::memory_order_release);
         return false;
     }
+    // evaluatePolicy has supplied this cycle's measurement to MRT.
+    if ((time - last_request_time_).seconds() >= period_sec_ && requestSolve())
+        last_request_time_ = time;
     return true;
 }
 void MpcExecution::workerLoop()
 {
     component_->applyWorkerThreadScheduling("MPC");
-    while (running_.load(std::memory_order_acquire))
+    for (;;)
     {
+        int rc;
+        do { rc = sem_wait(&work_available_); } while (rc == -1 && errno == EINTR);
+        if (rc != 0) {
+            failed_.store(true, std::memory_order_release);
+            return;
+        }
+        if (!running_.load(std::memory_order_acquire)) return;
         auto expected = Job::Requested;
         if (!job_.compare_exchange_strong(expected, Job::Running, std::memory_order_acq_rel))
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms_));
             continue;
-        }
         try { component_->advanceMpc(); }
         catch (const std::exception& error)
         {

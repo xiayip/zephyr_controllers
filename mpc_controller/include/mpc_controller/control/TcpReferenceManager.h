@@ -37,8 +37,9 @@ public:
   TcpReferenceManager(std::shared_ptr<ocs2::ReferenceManagerInterface> wrapped,
                       std::string base_frame, std::string tcp_frame,
                       size_t input_dim);
-  void subscribe(const rclcpp_lifecycle::LifecycleNode::SharedPtr &node);
+  void subscribe(const rclcpp_lifecycle::LifecycleNode::SharedPtr &node, bool managed_updates = false);
   const ControllerConfiguration& configuration() const { return *configuration_; }
+  ControllerConfiguration& mutableConfiguration() { return *configuration_; }
   /** Set once during controller initialization, before solver threads start. */
   void setRuntimeProfile(std::shared_ptr<RuntimeMotionProfile> profile);
   void configureWholeBody(bool mobile, std::vector<std::string> joints,
@@ -97,7 +98,7 @@ private:
   bool transformPath(const nav_msgs::msg::Path &path,
                      ocs2::vector_array_t &goals) const;
   bool acceptPose(const geometry_msgs::msg::PoseStamped &pose,
-                  bool interpolate);
+                  bool interpolate, bool streaming_source = false);
   void acceptRelative(const geometry_msgs::msg::TwistStamped &delta);
   void acceptPath(const nav_msgs::msg::Path &path, bool continuous = false);
   void plan(const std::vector<ocs2::vector_t> &poses, double duration,

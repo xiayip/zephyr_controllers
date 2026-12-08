@@ -45,3 +45,17 @@ TEST(StreamWatchdog, ActivationCannotReuseTheOldEnabledStream) {
   EXPECT_EQ(runtime.stream_received_ns.load(), 0);
   EXPECT_FALSE(runtime.streamExpired(2000000000));
 }
+
+TEST(StreamWatchdog, FaultDiagnosticRetainsTheGapEvenIfATargetArrivesLate) {
+  MotionRuntime runtime;
+  runtime.activate(); runtime.stream_enabled = true;
+  runtime.stream_received_ns = 1000000000;
+  ASSERT_TRUE(runtime.streamExpired(1105000000));
+  runtime.stream_enabled = false;  // RT latches the fault in the same cycle.
+  runtime.stream_received_ns = 1106000000;
+  EXPECT_EQ(runtime.stream_expired_age_ns.load(), 105000000);
+  EXPECT_FALSE(runtime.streamExpired(1110000000));
+  EXPECT_EQ(runtime.stream_expired_age_ns.load(), 105000000);
+  runtime.activate();
+  EXPECT_EQ(runtime.stream_expired_age_ns.load(), 0);
+}

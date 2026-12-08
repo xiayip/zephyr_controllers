@@ -70,19 +70,24 @@ MotionActionServer::MotionActionServer(rclcpp_lifecycle::LifecycleNode::SharedPt
       });
   const auto& config = reference_->configuration();
   runtime_->stream_mode = config.streaming();
-  if (runtime_->stream_mode) {
+  // A busy ordinary ROS callback must not starve a healthy 200 Hz pose source
+  // until the RT watchdog expires. Keep all motion state serialized together.
+  io_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+  rclcpp::SubscriptionOptions stream_options;
+  stream_options.callback_group = io_group_;
+  { // Stable endpoints across inactive parameter updates.
     runtime_->stream_timeout_ns = static_cast<int64_t>(config.command_timeout * 1e9);
     stream_max_age_ = config.max_message_age;
     stream_start_translation_ = config.start_translation;
     stream_start_rotation_ = config.start_rotation;
     stream_sub_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
         config.stream_topic, rclcpp::QoS(1).best_effort(),
-        [this](const geometry_msgs::msg::PoseStamped& p) { streamTarget(p); });
+        [this](const geometry_msgs::msg::PoseStamped& p) { streamTarget(p); }, stream_options);
     stream_service_ = node_->create_service<std_srvs::srv::SetBool>(config.stream_service,
         [this](std_srvs::srv::SetBool::Request::SharedPtr request,
                std_srvs::srv::SetBool::Response::SharedPtr response) {
           streamEnable(request->data, *response);
-        });
+        }, rclcpp::ServicesQoS(), io_group_);
   }
   status_pub_ = node_->create_publisher<MotionStatus>("~/motion_status", rclcpp::QoS(1).transient_local());
   server_ = rclcpp_action::create_server<Action>(node_, "~/execute_motion",
@@ -90,7 +95,8 @@ MotionActionServer::MotionActionServer(rclcpp_lifecycle::LifecycleNode::SharedPt
       [this](const std::shared_ptr<Handle> h) {
         return h == handle_ ? rclcpp_action::CancelResponse::ACCEPT : rclcpp_action::CancelResponse::REJECT;
       },
-      [this](std::shared_ptr<Handle> h) { accepted(std::move(h)); });
+      [this](std::shared_ptr<Handle> h) { accepted(std::move(h)); },
+      rcl_action_server_get_default_options(), io_group_);
   stop_service_ = node_->create_service<std_srvs::srv::Trigger>("~/stop",
       [this](std_srvs::srv::Trigger::Request::SharedPtr,
              std_srvs::srv::Trigger::Response::SharedPtr response) {
@@ -101,11 +107,40 @@ MotionActionServer::MotionActionServer(rclcpp_lifecycle::LifecycleNode::SharedPt
         stop(MotionStatus::CANCELED, "Stopped by ~/stop");
         response->success = true;
         response->message = "Stop requested; wait for motion_status IDLE (or inspect FAULT), no resume needed";
-      });
-  timer_ = node_->create_wall_timer(std::chrono::milliseconds(50), [this] { tick(); });
+      }, rclcpp::ServicesQoS(), io_group_);
+  reconfigure_check_service_ = node_->create_service<std_srvs::srv::Trigger>("~/can_reconfigure",
+      [this](std_srvs::srv::Trigger::Request::SharedPtr,
+             std_srvs::srv::Trigger::Response::SharedPtr response) {
+        response->success = !handle_ && !reserved_ && !stopping_ && runtime_->canReconfigure();
+        response->message = response->success ? "Inactive, released and final hold confirmed" :
+            "Reconfiguration refused: active owner, pending stop, invalid feedback or controller fault";
+      }, rclcpp::ServicesQoS(), io_group_);
+  timer_ = node_->create_wall_timer(std::chrono::milliseconds(50), [this] { tick(); }, io_group_);
+  rclcpp::ExecutorOptions options;
+  options.context = node_->get_node_base_interface()->get_context();
+  io_executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>(options);
+  io_executor_->add_callback_group(io_group_, node_->get_node_base_interface());
+  io_thread_ = std::thread([this, context = options.context] {
+    // Bounded waits also cover destruction before the worker's first spin:
+    // cancel() alone could run before spin() resets the executor's stop flag.
+    while (!io_stopping_.load() && rclcpp::ok(context))
+      io_executor_->spin_once(std::chrono::milliseconds(20));
+  });
+}
+
+MotionActionServer::~MotionActionServer() {
+  shutdown();
+}
+
+void MotionActionServer::shutdown() {
+  if (io_stopping_.exchange(true)) return;
+  io_executor_->cancel();
+  if (io_thread_.joinable()) io_thread_.join();
+  io_executor_->remove_callback_group(io_group_);
 }
 
 void MotionActionServer::streamTarget(const geometry_msgs::msg::PoseStamped& p) {
+  if (!runtime_->stream_mode) return;
   const auto sample = runtime_->samples.read();
   if (p.header.stamp.sec < 0 || p.header.stamp.nanosec >= 1000000000U) return;
   const int64_t stamp = rclcpp::Time(p.header.stamp).nanoseconds();
@@ -123,8 +158,15 @@ void MotionActionServer::streamTarget(const geometry_msgs::msg::PoseStamped& p) 
     runtime_->stream_received_ns.store(stream_target_received_);
 }
 void MotionActionServer::streamEnable(bool enable, std_srvs::srv::SetBool::Response& response) {
+  if (enable && !runtime_->stream_mode) {
+    response.message = "reference_input.mode is not pose_stream";
+    return;
+  }
   const auto sample = runtime_->samples.read();
   if (!enable) {
+    // Disable is a mode-independent stop request. Entry can fail while the
+    // shared controller is still on a finite-motion profile; recovery must
+    // confirm its hold before handing control back. This never clears faults.
     runtime_->stream_enabled.store(false);
     stream_target_received_ = 0;
     if (!runtime_->active) {
@@ -310,8 +352,14 @@ void MotionActionServer::tick() {
   status.state = runtime_->active ? sample.state : MotionStatus::INACTIVE;
   status.reason = runtime_->active ? sample.reason : MotionStatus::CONTROLLER_INACTIVE;
   if (runtime_->active && !fresh(sample)) {
-    status.state = MotionStatus::FAULT;
-    status.reason = MotionStatus::FEEDBACK_UNAVAILABLE;
+    // A retired epoch is not this activation's feedback. Allow only the same
+    // 200 ms freshness budget to receive its first RT sample; admission stays
+    // closed. Invalid feedback from the current epoch remains an immediate fault.
+    const auto since_activation = now - runtime_->activated_ns.load();
+    const bool awaiting_first = sample.activation_epoch != runtime_->activation_epoch.load() &&
+        since_activation >= 0 && since_activation <= 200000000;
+    status.state = awaiting_first ? MotionStatus::INITIALIZING : MotionStatus::FAULT;
+    status.reason = awaiting_first ? MotionStatus::NONE : MotionStatus::FEEDBACK_UNAVAILABLE;
   }
   status.message = status.state == MotionStatus::INITIALIZING && status.reason == MotionStatus::NONE ?
       "Initializing reference and waiting for a valid MPC policy" : reasonText(status.reason);
@@ -403,6 +451,21 @@ void MotionActionServer::tick() {
     feedback->base_position_error = base_errors_[0];
     feedback->base_yaw_error = base_errors_[1];
     handle_->publish_feedback(feedback);
+  }
+  if (status.state == MotionStatus::FAULT && status.reason == MotionStatus::TIMED_OUT && runtime_->stream_mode) {
+    const double age = (now - runtime_->stream_received_ns.load()) * 1e-9;
+    status.message = "Pose stream timed out: target gap at fault=" +
+        std::to_string(runtime_->stream_expired_age_ns.load() * 1e-9) +
+        " s, limit=" + std::to_string(runtime_->stream_timeout_ns * 1e-9) +
+        " s, current accepted target age=" + std::to_string(age) + " s";
+  }
+  if (status.state == MotionStatus::FAULT) {
+    if (!reported_fault_ || reported_fault_reason_ != status.reason)
+      RCLCPP_ERROR(node_->get_logger(), "Controller fault reason=%u: %s", status.reason, status.message.c_str());
+    reported_fault_ = true;
+    reported_fault_reason_ = status.reason;
+  } else {
+    reported_fault_ = false;
   }
   status_pub_->publish(status);
 }

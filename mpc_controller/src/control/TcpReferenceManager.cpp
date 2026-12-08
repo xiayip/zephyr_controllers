@@ -107,9 +107,9 @@ void TcpReferenceManager::preSolverRun(scalar_t init_time, scalar_t final_time,
   whole_body_->solver = pending_body_;
 }
 void TcpReferenceManager::subscribe(
-    const rclcpp_lifecycle::LifecycleNode::SharedPtr &node) {
+    const rclcpp_lifecycle::LifecycleNode::SharedPtr &node, bool managed_updates) {
   node_ = node;
-  configuration_ = std::make_unique<ControllerConfiguration>(node);
+  configuration_ = std::make_unique<ControllerConfiguration>(node, managed_updates);
   const auto parameter = [&](const char *key, double fallback, bool allow_zero = false) {
     const double value = node->has_parameter(key)
                              ? node->get_parameter(key).as_double()
@@ -164,8 +164,7 @@ void TcpReferenceManager::subscribe(
                        error.what());
         }
       });
-  // A streaming instance has one exclusive, explicitly gated source.
-  if (configuration_->streaming()) return;
+  // Endpoints persist; each callback gates its source against the current input mode.
   pose_sub_ = node->create_subscription<geometry_msgs::msg::Pose>(
       "tcp_target", 1, [this](geometry_msgs::msg::Pose::ConstSharedPtr p) {
         geometry_msgs::msg::PoseStamped s;
@@ -186,6 +185,7 @@ void TcpReferenceManager::subscribe(
   twist_sub_ = node->create_subscription<geometry_msgs::msg::Twist>(
       "tcp_target/twist", 1,
       [this](geometry_msgs::msg::Twist::ConstSharedPtr p) {
+        if (configuration_->streaming()) return;
         const auto session = target_session_.token();
         const auto generation = input_generation_.load();
         if (!session)
@@ -196,7 +196,7 @@ void TcpReferenceManager::subscribe(
           if (!std::isfinite(v))
             return;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!target_session_.accepts(session) || motion_owned_ || profile_change_pending_ ||
+        if (configuration_->streaming() || !target_session_.accepts(session) || motion_owned_ || profile_change_pending_ ||
             generation != input_generation_.load())
           return;
         target_ = sample(time_);
@@ -228,10 +228,11 @@ bool TcpReferenceManager::transform(const geometry_msgs::msg::PoseStamped &p,
   }
 }
 bool TcpReferenceManager::acceptStreamingPose(const geometry_msgs::msg::PoseStamped& pose) {
-  return acceptPose(pose, false);
+  return acceptPose(pose, false, true);
 }
 bool TcpReferenceManager::acceptPose(const geometry_msgs::msg::PoseStamped &p,
-                                     bool interpolate_target) {
+                                     bool interpolate_target, bool streaming_source) {
+  if (configuration_->streaming() != streaming_source) return false;
   const auto session = target_session_.token();
   const auto generation = input_generation_.load();
   if (!session)
@@ -240,7 +241,7 @@ bool TcpReferenceManager::acceptPose(const geometry_msgs::msg::PoseStamped &p,
   if (!transform(p, goal))
     return false;
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!target_session_.accepts(session) || motion_owned_ || profile_change_pending_ ||
+  if (configuration_->streaming() != streaming_source || !target_session_.accepts(session) || motion_owned_ || profile_change_pending_ ||
       generation != input_generation_.load())
     return false;
   twist_active_ = false;
@@ -260,6 +261,7 @@ bool TcpReferenceManager::acceptPose(const geometry_msgs::msg::PoseStamped &p,
 }
 void TcpReferenceManager::acceptRelative(
     const geometry_msgs::msg::TwistStamped &delta) {
+  if (configuration_->streaming()) return;
   const auto session = target_session_.token();
   const auto generation = input_generation_.load();
   if (!session)
@@ -272,7 +274,7 @@ void TcpReferenceManager::acceptRelative(
     if (!translation.allFinite() || !rotation.allFinite())
       throw std::invalid_argument("Invalid relative target");
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!target_session_.accepts(session) || motion_owned_ || profile_change_pending_ ||
+    if (configuration_->streaming() || !target_session_.accepts(session) || motion_owned_ || profile_change_pending_ ||
         generation != input_generation_.load())
       return;
     vector_t goal = sample(time_);
@@ -306,6 +308,7 @@ void TcpReferenceManager::acceptRelative(
   }
 }
 void TcpReferenceManager::acceptPath(const nav_msgs::msg::Path &path, bool continuous) {
+  if (configuration_->streaming()) return;
   const auto session = target_session_.token();
   const auto generation = input_generation_.load();
   if (!session || path.poses.empty() || path.poses.size() > 1000)
@@ -314,7 +317,7 @@ void TcpReferenceManager::acceptPath(const nav_msgs::msg::Path &path, bool conti
   if (!transformPath(path, goals))
     return;
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!target_session_.accepts(session) || motion_owned_ || profile_change_pending_ ||
+  if (configuration_->streaming() || !target_session_.accepts(session) || motion_owned_ || profile_change_pending_ ||
       generation != input_generation_.load())
     return;
   try {
@@ -352,6 +355,9 @@ void TcpReferenceManager::plan(const std::vector<vector_t> &goals,
       const double scale = (body->times.back()-time_) / (times.back()-time_);
       for (auto& t : times) t = time_ + (t-time_) * scale;
     }
+    for (size_t i = 1; i < times.size(); ++i)
+      if (!std::isfinite(times[i]) || !(times[i] > times[i - 1]))
+        throw std::invalid_argument("Retimed TCP timestamps must be strictly increasing");
     if (!std::isfinite(times.back()) || (body && times.back()-time_ > 3600))
       throw std::invalid_argument("Motion exceeds one-hour reference budget");
     commit(TargetTrajectories(times, poses, vector_array_t(times.size(), vector_t::Zero(input_dim_))), body);
@@ -376,7 +382,7 @@ void TcpReferenceManager::plan(const std::vector<vector_t> &goals,
         steps.push_back(step);
       }
     }
-    auto path = makeContinuousTcpPath(points, limits, requested_duration, steps);
+    auto path = makeContinuousTcpPath(points, limits, requested_duration, steps, time_);
     for (size_t i = 0; i < path.times.size(); ++i) {
       path.times[i] += time_;
       if (!std::isfinite(path.times[i]) || (i && path.times[i] <= path.times[i - 1]))
@@ -466,8 +472,8 @@ bool TcpReferenceManager::validateTimedGoal(
     return g.time_from_start.empty() || reject("time_from_start requires TIMED_PATH");
   if (g.waypoints.size() < 2 || g.waypoints.size() > 10000 ||
       g.time_from_start.size() != g.waypoints.size() || g.time_from_start.front() != 0. ||
-      g.time_from_start.back() > 3600. || g.speed_scale != 1. || !g.whole_body_references.empty())
-    return reject("Invalid timed path dimensions, scale or whole-body extension");
+      g.time_from_start.back() > 3600. || g.speed_scale != 1.)
+    return reject("Invalid timed path dimensions or scale");
   const auto& header = g.waypoints.front().header;
   for (size_t i = 0; i < g.waypoints.size(); ++i)
     if (!std::isfinite(g.time_from_start[i]) ||
@@ -494,8 +500,8 @@ bool TcpReferenceManager::validateWholeBodyGoal(
       throw std::invalid_argument("Whole-body reference supports up to 32 scalar states");
     if (!base && !posture) throw std::invalid_argument("Whole-body references require a positive weight");
     if (base && !mobile_) throw std::invalid_argument("Base reference requires a mobile model");
-    if (g.mode != Goal::POSE && g.mode != Goal::CONTINUOUS_PATH)
-      throw std::invalid_argument("Whole-body references support POSE or CONTINUOUS_PATH only");
+    if (g.mode != Goal::POSE && g.mode != Goal::CONTINUOUS_PATH && g.mode != Goal::TIMED_PATH)
+      throw std::invalid_argument("Whole-body references support POSE, CONTINUOUS_PATH or TIMED_PATH only");
     if (g.whole_body_references.size() != (g.mode == Goal::POSE ? 1 : g.waypoints.size()))
       throw std::invalid_argument("Whole-body reference count must match TCP targets");
     if ((g.base_position_weight > 0 && (!std::isfinite(g.base_position_tolerance) || g.base_position_tolerance <= 0)) ||
@@ -647,7 +653,27 @@ bool TcpReferenceManager::startMotion(
         if (!std::isfinite(times[i]) || (i && times[i] <= times[i-1]))
           throw std::invalid_argument("Timed path timestamps lose precision");
       }
-      commit(TargetTrajectories(times, goals, vector_array_t(times.size(), vector_t::Zero(input_dim_))));
+      vector_array_t body_states;
+      vector_t body_weights;
+      // Keep TCP-only TIMED_PATH behavior, including implicit gripper hold.
+      // A measured whole-body start is needed only for an explicit extension.
+      if (!request.whole_body_references.empty())
+        prepareWholeBody(request, measured_state, body_states, body_weights);
+      std::shared_ptr<WholeBodyTrajectory> body;
+      if (!body_states.empty()) {
+        body_states.erase(body_states.begin()); // TIMED_PATH already includes the start sample.
+        for (int j=0; j<body_weights.size(); ++j) {
+          const auto& names = request.whole_body_references.front().posture.name;
+          if (j==gripper_index_ && std::find(names.begin(),names.end(),gripper_.joint)==names.end())
+            continue; // Existing implicit closure hold is not a new requested start.
+          double delta = body_states.front()[j]-measured_state[j];
+          if (mobile_ && j==2) delta=std::atan2(std::sin(delta),std::cos(delta));
+          if (body_weights[j]>0 && std::abs(delta)>.01)
+            throw std::invalid_argument("Timed state reference start differs from fresh measured state");
+        }
+        body=makeTimedWholeBodyTrajectory(times,std::move(body_states),body_weights,mobile_ ? 2 : -1);
+      }
+      commit(TargetTrajectories(times, goals, vector_array_t(times.size(), vector_t::Zero(input_dim_))), body);
       times_ = std::move(times); poses_ = std::move(goals); target_ = poses_.back();
     } else {
       vector_array_t body_states;

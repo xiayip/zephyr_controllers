@@ -58,6 +58,16 @@ TEST(ControlPolicy, RejectsTimeReversalAndNonfiniteValues) {
     EXPECT_FALSE(usablePolicy(1.1, invalid_number, 1, 2, 0.1, 0.5));
     EXPECT_FALSE(usablePolicy(1.1, 1.11, 1, 2, 0.1, invalid_number));
 }
+TEST(ControlPolicy, IdentifiesTheFailedGuardAndKnot) {
+    Vectors states(2, Eigen::VectorXd::Zero(6)), inputs = states;
+    inputs[1](2) = invalid_number;
+    const auto issue = checkPolicy(std::vector<double>{1, 2}, states, inputs, 6, 6);
+    EXPECT_STREQ(issue.reason, "nonfinite input");
+    EXPECT_EQ(issue.knot, 1);
+    EXPECT_STREQ(policyTimingError(2, 2.01, 1, 3, 0, .5), "policy start is stale");
+    EXPECT_STREQ(policyTimingError(2, 2.01, 1.9, 3, .6, .5), "last policy receipt is stale");
+    EXPECT_STREQ(policyTimingError(2, 2.01, 1.9, 2, 0, .5), "sample exceeds policy horizon");
+}
 TEST(GravityOutput, FixedArmUsesItsNamedDofs) {
     const auto full = Eigen::VectorXd::LinSpaced(6, 10, 15).eval();
     Eigen::VectorXd arm(6);

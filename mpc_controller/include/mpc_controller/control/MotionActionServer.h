@@ -7,10 +7,11 @@
 #include <zephyr_msgs/action/execute_cartesian_motion.hpp>
 #include <mpc_controller/control/MotionRuntime.h>
 #include <mpc_controller/control/TcpReferenceManager.h>
+#include <thread>
 
 namespace zephyr::mpc {
-// All callbacks use the lifecycle node's mutually-exclusive default callback group.
-// RT and lifecycle code communicate only through MotionRuntime.
+// Motion I/O stays mutually exclusive on its own executor, independent of the
+// controller-manager executor's other callbacks. RT/lifecycle use MotionRuntime.
 class MotionActionServer {
 public:
   using Action = zephyr_msgs::action::ExecuteCartesianMotion;
@@ -18,6 +19,10 @@ public:
   MotionActionServer(rclcpp_lifecycle::LifecycleNode::SharedPtr node,
                     std::shared_ptr<TcpReferenceManager> reference,
                     std::shared_ptr<MotionRuntime> runtime);
+  ~MotionActionServer();
+  // The profile coordinator shares ownership admission with motion/stream I/O.
+  rclcpp::CallbackGroup::SharedPtr callbackGroup() const { return io_group_; }
+  void shutdown();
 private:
   rclcpp_action::GoalResponse goal(const rclcpp_action::GoalUUID&,
                                  std::shared_ptr<const Action::Goal>);
@@ -34,8 +39,13 @@ private:
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
   std::shared_ptr<TcpReferenceManager> reference_;
   std::shared_ptr<MotionRuntime> runtime_;
+  rclcpp::CallbackGroup::SharedPtr io_group_;
+  std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> io_executor_;
+  std::atomic_bool io_stopping_{false};
+  std::thread io_thread_;
   rclcpp_action::Server<Action>::SharedPtr server_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr stop_service_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reconfigure_check_service_;
   rclcpp::Publisher<MotionStatus>::SharedPtr status_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr stream_sub_;
@@ -56,6 +66,8 @@ private:
   int64_t started_ns_{0}, settled_ns_{0}, stopped_ns_{0};
   uint64_t stop_token_{0}, activation_epoch_{0};
   uint16_t reason_{MotionStatus::NONE};
+  uint16_t reported_fault_reason_{MotionStatus::NONE};
+  bool reported_fault_{false};
   std::string message_;
 };
 }  // namespace zephyr::mpc

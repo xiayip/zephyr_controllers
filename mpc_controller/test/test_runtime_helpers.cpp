@@ -8,6 +8,39 @@
 
 using namespace zephyr::mpc;
 
+TEST(RuntimeHelpers, ReconfigureRequiresInactiveConfirmedHoldAndValidFinalControlFeedback) {
+  MotionRuntime runtime;
+  EXPECT_TRUE(runtime.canReconfigure()); // Never activated.
+  runtime.activate();
+  EXPECT_FALSE(runtime.canReconfigure());
+  runtime.active = false;
+  EXPECT_FALSE(runtime.canReconfigure()); // Inactive alone is not a confirmed stop.
+  runtime.stopped_epoch = runtime.activation_epoch.load();
+  EXPECT_FALSE(runtime.canReconfigure()); // No measured final control sample.
+  MotionSample sample;
+  sample.activation_epoch = runtime.activation_epoch.load();
+  sample.valid = true;
+  sample.state = MotionStatus::IDLE;
+  sample.received_ns = 1; // An inactive controller does not continue updating RT feedback.
+  runtime.samples.tryWrite(sample);
+  EXPECT_TRUE(runtime.canReconfigure());
+  runtime.stop_request = 1;
+  EXPECT_FALSE(runtime.canReconfigure());
+  runtime.stop_release = 1;
+  for (auto reason : {MotionStatus::FEEDBACK_UNAVAILABLE, MotionStatus::SOLVER_FAILED,
+                      MotionStatus::POLICY_FAILED, MotionStatus::STOP_UNCONFIRMED}) {
+    sample.reason = reason;
+    runtime.samples.tryWrite(sample);
+    EXPECT_FALSE(runtime.canReconfigure());
+  }
+  sample.reason = MotionStatus::TIMED_OUT; // Healthy stream loss can still return to Sleep.
+  runtime.samples.tryWrite(sample);
+  EXPECT_TRUE(runtime.canReconfigure());
+  sample.valid = false;
+  runtime.samples.tryWrite(sample);
+  EXPECT_FALSE(runtime.canReconfigure());
+}
+
 TEST(RuntimeHelpers, AutomaticMotionDeadlineIsFiniteAndExplicitDeadlineIsNeverExtended) {
   EXPECT_DOUBLE_EQ(motionTimeoutSeconds(40, 100, 0.4), 40);
   EXPECT_DOUBLE_EQ(motionTimeoutSeconds(0, 100, 0.4), 125.4);
@@ -84,7 +117,6 @@ TEST(RuntimeHelpers, ExecutionCadencePreservesPreviousDefaults) {
   const auto explicit_rate =
       runtime::computeMpcExecutionParams(200, 50, logger);
   EXPECT_DOUBLE_EQ(explicit_rate.mpc_period_sec, 0.02);
-  EXPECT_EQ(explicit_rate.thread_sleep_ms, 10);
   const auto fallback = runtime::computeMpcExecutionParams(200, 0, logger);
   EXPECT_DOUBLE_EQ(fallback.mpc_period_sec, 0.02);
   const auto excessive = runtime::computeMpcExecutionParams(200, 400, logger);

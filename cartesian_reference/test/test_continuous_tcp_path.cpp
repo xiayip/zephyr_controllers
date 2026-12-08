@@ -247,3 +247,35 @@ TEST(ContinuousTcpPath, DirectionalBoundIsFrameIndependent) {
   l.velocity_direction.setZero();
   EXPECT_THROW(makeContinuousTcpPath(original, l), std::invalid_argument);
 }
+
+TEST(ContinuousTcpPath, EpochAliasedGridSampleKeepsExactWaypoint) {
+  constexpr double epoch = 1796646902.0;
+  TcpPathLimits limits;
+  limits.sample_interval = 0.04;
+  const std::vector<Eigen::VectorXd> points{pose(0), pose(0.001), pose(0.002)};
+  for (double delta : {-1e-8, 1e-8}) {
+    const std::vector<double> steps{1.0 + delta, 1.0 - delta};
+    const auto relative = makeContinuousTcpPath(points, limits, 2.0, steps);
+    const double knot = relative.waypoint_times[1];
+    ASSERT_NE(knot, 1.0);
+    ASSERT_EQ(epoch + 1.0, epoch + knot);
+    ASSERT_EQ(std::count(relative.times.begin(), relative.times.end(), 1.0), 1);
+
+    const auto path = makeContinuousTcpPath(points, limits, 2.0, steps, epoch);
+    ASSERT_EQ(path.times.size() + 1, relative.times.size());
+    EXPECT_EQ(path.waypoint_times, relative.waypoint_times);
+    EXPECT_EQ(path.times.front(), 0.0);
+    EXPECT_EQ(path.times.back(), 2.0);
+    const auto it = std::find(path.times.begin(), path.times.end(), knot);
+    ASSERT_NE(it, path.times.end());
+    EXPECT_LT((path.poses[it - path.times.begin()] - points[1]).norm(), 1e-12);
+    for (size_t i = 1; i < path.times.size(); ++i)
+      EXPECT_GT(epoch + path.times[i], epoch + path.times[i-1]);
+  }
+}
+
+TEST(ContinuousTcpPath, RejectsIndistinguishableRequiredWaypoints) {
+  constexpr double epoch = 1796646902.0;
+  const std::vector<Eigen::VectorXd> points{pose(0), pose(.001), pose(.001), pose(.002)};
+  EXPECT_THROW(makeContinuousTcpPath(points, {}, 2.0, {1., 1e-8, 1.}, epoch), std::invalid_argument);
+}

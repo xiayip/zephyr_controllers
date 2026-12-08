@@ -13,6 +13,11 @@ double smooth(double t) { return t*t*t*(10+t*(-15+6*t)); }
 ocs2::vector_t WholeBodyTrajectory::sample(double time) const {
   if (time <= times.front()) return states.front();
   if (time >= times.back()) return states.back();
+  if (caller_timed) {
+    const auto i = std::upper_bound(times.begin(), times.end(), time) - times.begin() - 1;
+    const double u = (time-times[i])/(times[i+1]-times[i]);
+    return (1-u)*states[i]+u*states[i+1];
+  }
   const double s = smooth((time-times.front())/(times.back()-times.front()));
   const size_t i = std::min(progress.size()-2,
       static_cast<size_t>(std::upper_bound(progress.begin(), progress.end(), s) - progress.begin() - 1));
@@ -21,8 +26,28 @@ ocs2::vector_t WholeBodyTrajectory::sample(double time) const {
       (-2*u*u*u + 3*u*u)*states[i + 1] + (u*u*u - u*u)*h*slopes[i + 1];
 }
 void WholeBodyTrajectory::stretch(double factor) {
+  if (caller_timed && factor != 1.) throw std::invalid_argument("Caller-timed state reference cannot be stretched");
   if (!std::isfinite(factor) || factor < 1) throw std::invalid_argument("Invalid whole-body time scale");
   for (auto& t : times) t = times.front() + (t - times.front()) * factor;
+}
+
+std::shared_ptr<WholeBodyTrajectory> makeTimedWholeBodyTrajectory(
+    const std::vector<double>& times, ocs2::vector_array_t states,
+    const ocs2::vector_t& weights, int yaw_index) {
+  if (times.size()<2 || times.size()!=states.size() || weights.size()==0 ||
+      !weights.allFinite() || (weights.array()<0).any() || yaw_index < -1 || yaw_index >= weights.size())
+    throw std::invalid_argument("Invalid timed state reference dimensions/weights");
+  for (size_t i=0; i<times.size(); ++i) {
+    if (!std::isfinite(times[i]) || (i && times[i]<=times[i-1]) ||
+        states[i].size()!=weights.size() || !states[i].allFinite())
+      throw std::invalid_argument("Invalid timed state reference sample");
+    if (i && yaw_index>=0)
+      states[i][yaw_index]=states[i-1][yaw_index]+wrap(states[i][yaw_index]-states[i-1][yaw_index]);
+  }
+  auto path=std::make_shared<WholeBodyTrajectory>();
+  path->times=times;path->states=std::move(states);path->weights=weights;
+  path->yaw_index=yaw_index;path->caller_timed=true;
+  return path;
 }
 
 std::shared_ptr<WholeBodyTrajectory> makeWholeBodyTrajectory(

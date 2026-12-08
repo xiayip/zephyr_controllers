@@ -85,6 +85,9 @@ struct mpc_visualizer_config {
     double control_period{0.02};
     std::string tcp_ee_frame;
     std::optional<PinocchioGeometryInterface> pinocchio_geometry;
+    // Collision checks can retain independently measured joints while TCP
+    // kinematics and optimizer states keep their original dimensions.
+    std::optional<PinocchioInterface> collision_model;
     std::optional<zephyr::mpc::ConfigurationExpansion> configuration_expansion;
     bool self_collision_enabled{false};
     scalar_t self_collision_activation_distance{0};

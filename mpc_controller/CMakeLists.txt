@@ -33,11 +33,13 @@ set(controller_target ${PROJECT_NAME}_core)
 add_library(${controller_target} SHARED
   src/mpc_controller.cpp
   src/control/CtrlComponent.cpp
+  src/control/RuntimeConfiguration.cpp
   src/control/BaseKinematics.cpp
   src/control/TcpKinematics.cpp
   src/control/TcpReferenceManager.cpp
   src/control/WholeBodyReference.cpp
   src/control/UrdfMimic.cpp
+  src/control/ObservedCollision.cpp
   src/control/MotionActionServer.cpp
   src/control/RuntimeMotionProfile.cpp
   src/control/MotionProfileServer.cpp
@@ -105,6 +107,10 @@ if(BUILD_TESTING)
   target_link_libraries(test_stream_watchdog Eigen3::Eigen Threads::Threads)
   ament_add_gtest(test_gripper test/test_gripper.cpp)
   target_link_libraries(test_gripper ${controller_target})
+  ament_add_gtest(test_clearance_cost test/test_clearance_cost.cpp)
+  target_link_libraries(test_clearance_cost ${controller_target})
+  ament_add_gtest(test_observed_collision test/test_observed_collision.cpp)
+  target_link_libraries(test_observed_collision ${controller_target})
   ament_add_gtest(test_control_safety test/test_control_safety.cpp)
   target_include_directories(test_control_safety PRIVATE include)
   target_compile_features(test_control_safety PRIVATE cxx_std_17)
