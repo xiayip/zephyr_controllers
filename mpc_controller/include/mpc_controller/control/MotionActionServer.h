@@ -30,6 +30,7 @@ private:
   void tick();
   void streamTarget(const geometry_msgs::msg::PoseStamped&);
   void streamEnable(bool enable, std_srvs::srv::SetBool::Response&);
+  std::string streamDiagnostics(int64_t now) const;
   void stop(uint16_t reason, const std::string& message);
   void finish(bool success, const MotionSample& sample);
   geometry_msgs::msg::PoseStamped actual(const MotionSample&) const;
@@ -53,6 +54,10 @@ private:
   geometry_msgs::msg::PoseStamped stream_target_;
   int64_t stream_target_received_{0}, stream_target_stamp_{0};
   uint64_t stream_epoch_{0};
+  int64_t stream_callback_ns_{0};
+  uint64_t stream_callbacks_{0}, stream_commits_{0};
+  double stream_message_age_{0};
+  const char* stream_decision_{"no message"};
   bool stream_disable_pending_{false};
   double stream_max_age_{0.1}, stream_start_translation_{0.01}, stream_start_rotation_{0.05};
   SpeedLimits settle_limits_{0.005, 0.03, 0.03, 0.01, 0.03};

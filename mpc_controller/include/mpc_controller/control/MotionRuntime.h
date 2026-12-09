@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <mpc_controller/control/ControlSafety.h>
 #include <mpc_controller/control/MeasuredMotion.h>
 #include <zephyr_msgs/msg/controller_motion_status.hpp>
@@ -38,6 +39,7 @@ struct MotionSample {
   uint8_t state{MotionStatus::INACTIVE};
   uint16_t reason{MotionStatus::NONE};
   bool valid{false};
+  bool collision_feedback_unavailable{false};
 };
 struct MotionRuntime {
   TryWriteMailbox<MotionSample> samples;
@@ -54,6 +56,9 @@ struct MotionRuntime {
   std::atomic<int64_t> stream_expired_age_ns{0};
   int64_t stream_timeout_ns{100000000}; // initialization-only
   std::atomic_bool stream_mode{false}; // changed only at activation
+  // Configuration-time callback, used only by non-RT admission. Observed joints
+  // continue receiving feedback while this controller owns no interfaces.
+  std::function<bool()> collision_feedback_ready;
   bool streamExpired(int64_t now) {
     if (!stream_enabled.load()) return false;
     const auto received = stream_received_ns.load();
@@ -81,8 +86,12 @@ struct MotionRuntime {
     const auto sample = samples.read();
     // Inactive controllers no longer update feedback. Inspect the final RT result,
     // not the wall-clock age of the status publisher's retired sample.
-    return sample.activation_epoch == epoch && sample.valid &&
-        (sample.reason == MotionStatus::NONE || sample.reason == MotionStatus::TIMED_OUT);
+    if (sample.activation_epoch != epoch || !sample.valid) return false;
+    if (sample.reason == MotionStatus::NONE || sample.reason == MotionStatus::TIMED_OUT) return true;
+    // A missing external joint is not a collision. Reactivation still starts
+    // with a fresh collision check before any tracking output can be enabled.
+    return sample.reason == MotionStatus::COLLISION_BLOCKED && sample.collision_feedback_unavailable &&
+        collision_feedback_ready && collision_feedback_ready();
   }
   // Input ownership is independent of the selected joint output algorithm.
   bool streamOutputAllowed() const {

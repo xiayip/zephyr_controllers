@@ -347,6 +347,11 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             observed_collision_monitor_ = std::make_unique<CollisionProximity>(
                 *observed_collision_geometry_, interface_->getSelfCollisionMinimumDistance() + 1e-6);
             collision_joint_feedback_ = std::make_shared<CollisionJointFeedback>(observed_joints, observed_timeout);
+            if (motion_runtime_) motion_runtime_->collision_feedback_ready =
+                [feedback = collision_joint_feedback_, clock = node_->get_clock()] {
+                    const auto sample = feedback->latest();
+                    return feedback->fresh(sample, clock->now().seconds(), steadyMicroseconds());
+                };
             collision_joint_subscription_ = node_->create_subscription<sensor_msgs::msg::JointState>(
                 observed_topic, rclcpp::SensorDataQoS().keep_last(1),
                 [feedback = collision_joint_feedback_, clock = node_->get_clock()](sensor_msgs::msg::JointState::ConstSharedPtr message) {
@@ -1293,14 +1298,13 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
     CollisionStatus CtrlComponent::collisionStatus() const
     {
         if (!collision_check_enabled_) return CollisionStatus::Safe;
+        bool feedback_ready = true;
         if (collision_joint_feedback_) {
             const auto sample = collision_joint_feedback_->latest();
-            if (!collision_joint_feedback_->fresh(sample, node_->now().seconds(), steadyMicroseconds()))
-                return steadyMicroseconds() - collision_started_us_ < static_cast<int64_t>(collision_check_timeout_ * 1e6)
-                    ? CollisionStatus::Pending : CollisionStatus::Stale;
+            feedback_ready = collision_joint_feedback_->fresh(sample, node_->now().seconds(), steadyMicroseconds());
         }
         return collision_watchdog_.status(steadyMicroseconds(), collision_started_us_,
-            static_cast<int64_t>(collision_check_timeout_ * 1e6));
+            static_cast<int64_t>(collision_check_timeout_ * 1e6), feedback_ready);
     }
 
     void CtrlComponent::requestVisualizationUpdate()
@@ -1388,14 +1392,16 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             return;
         }
 
-        if (collision_check_enabled_)
+        const auto observed_ready = [&] {
+            return !collision_joint_feedback_ || collision_joint_feedback_->fresh(
+                snap.observed_joints, node_->now().seconds(), steadyMicroseconds());
+        };
+        if (collision_check_enabled_ && observed_ready())
         {
             // Check measured geometry AND commanded geometry. Failure is not
             // clearance, and re-rendering an old snapshot cannot renew its age.
             const auto check = [&](const vector_t& q, bool& collision) {
               try {
-                if (collision_joint_feedback_ && !collision_joint_feedback_->fresh(
-                        snap.observed_joints, node_->now().seconds(), steadyMicroseconds())) return false;
                 const auto geometry_q = observed_collision_model_ ?
                     observed_collision_model_->configuration(q, snap.observed_joints->positions) : q;
                 if (observed_collision_monitor_) {
@@ -1419,7 +1425,10 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             bool collision = false;
             bool valid = check(obs.state, collision);
             if (valid && snap.collision_state.size() > 0) valid = check(snap.collision_state, collision);
-            collision_watchdog_.record(valid, collision, snap.observed_at_us);
+            // Missing external feedback is handled separately by collisionStatus.
+            // Do not turn a reconnect into a geometry-evaluation failure, or
+            // refresh an old result with a stale observation.
+            if (observed_ready()) collision_watchdog_.record(valid, collision, snap.observed_at_us);
         }
 
         if (prediction_visualization_enabled_)

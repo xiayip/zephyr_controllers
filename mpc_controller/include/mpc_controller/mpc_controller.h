@@ -105,6 +105,7 @@ private:
         // Faults are latched until explicit lifecycle reactivation. Ordinary
         // stops only discard the old motion; there is no second enable switch.
         std::atomic<uint16_t> motion_fault_{MotionStatus::NONE};
+        bool collision_feedback_fault_{false}; // Owned by lifecycle/update, like the RT sample.
         std::shared_ptr<MotionRuntime> motion_runtime_{std::make_shared<MotionRuntime>()};
         std::unique_ptr<MotionActionServer> motion_server_;
         std::unique_ptr<MotionProfileServer> profile_server_;

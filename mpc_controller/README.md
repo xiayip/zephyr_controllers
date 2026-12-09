@@ -1080,6 +1080,9 @@ callbacks and endpoints are destroyed.
   the stream and requires a new handshake. `stream.max_message_age` defaults to 0.1 s.
   Timeout diagnostics retain the gap measured at the fault separately from the
   latest accepted-target age, which a late in-flight callback can refresh.
+  Stream status also reports callback/commit counts, callback and message ages,
+  and the last live admission decision. The latter survives a latched fault so
+  subsequent fault rejections do not obscure the original intake failure.
 - Input gating applies to both output policies and to all owned arm/base/gripper
   commands. A lifecycle `active` state alone is not readiness.
 

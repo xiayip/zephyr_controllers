@@ -536,6 +536,24 @@ TEST_F(StreamMotionTest, StreamIntakeDoesNotWaitForTheParentExecutor) {
   EXPECT_LT(motionSteadyNs() - runtime->stream_received_ns.load(), 50000000);
   EXPECT_FALSE(runtime->streamExpired(motionSteadyNs()));
 }
+TEST_F(StreamMotionTest, DiagnosticsDistinguishIntakeGapFromRejectedTargets) {
+  publishTarget(); ASSERT_TRUE(enable(true)->success);
+  auto pub = node->create_publisher<geometry_msgs::msg::PoseStamped>(streamTopic(), 1);
+  pub->on_activate(); pump(20ms);
+  auto target = goal().target; target.header.frame_id = "wrong";
+  for (int i=0; i<20; ++i) {
+    target.header.stamp=node->now(); pub->publish(target); pump(5ms);
+  }
+  EXPECT_NE(latest_status.message.find("last live decision=wrong frame"), std::string::npos);
+  EXPECT_TRUE(runtime->streamExpired(motionSteadyNs()));
+  sample.state=MotionStatus::FAULT; sample.reason=MotionStatus::TIMED_OUT;
+  runtime->stream_enabled=false; refresh();
+  for (int i=0; i<20; ++i) {
+    target.header.stamp=node->now(); pub->publish(target); pump(5ms);
+  }
+  EXPECT_NE(latest_status.message.find("last live decision=wrong frame"), std::string::npos);
+  EXPECT_NE(latest_status.message.find("stream callbacks="), std::string::npos);
+}
 TEST_F(StreamMotionTest, DisableWaitsForHoldAndMeasuredStandstill) {
   publishTarget(); ASSERT_TRUE(enable(true)->success);
   EXPECT_FALSE(enable(false)->success);

@@ -103,6 +103,19 @@ TEST(CollisionMonitor, StartupWaitsForAValidCheckButHasADeadline) {
     monitor.record(true, false, 351);
     EXPECT_EQ(monitor.status(352, 100, 250), CollisionStatus::Safe);
 }
+
+TEST(CollisionMonitor, ExternalFeedbackLossIsDistinctFromCollisionOrCheckerFailure) {
+    CollisionWatchdog monitor;
+    EXPECT_EQ(monitor.status(100, 100, 250, false), CollisionStatus::Pending);
+    EXPECT_EQ(monitor.status(351, 100, 250, false), CollisionStatus::FeedbackUnavailable);
+    monitor.record(true, false, 350);
+    EXPECT_EQ(monitor.status(360, 100, 250, false), CollisionStatus::FeedbackUnavailable);
+    EXPECT_EQ(monitor.status(360, 100, 250, true), CollisionStatus::Safe);
+    monitor.record(true, true, 350);
+    EXPECT_EQ(monitor.status(360, 100, 250, false), CollisionStatus::Collision);
+    monitor.record(false, false, 350);
+    EXPECT_EQ(monitor.status(360, 100, 250, false), CollisionStatus::Invalid);
+}
 TEST(CollisionMonitor, CheckFailureIsNeverClearance) {
     CollisionWatchdog monitor;
     monitor.record(true, false, 100);

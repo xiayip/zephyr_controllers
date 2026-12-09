@@ -160,10 +160,16 @@ namespace zephyr::mpc
             collision != CollisionStatus::Safe && collision != CollisionStatus::Pending)
         {
             motion_fault_ = MotionStatus::COLLISION_BLOCKED;
+            collision_feedback_fault_ = collision == CollisionStatus::FeedbackUnavailable;
             const char* reason = collision == CollisionStatus::Collision ? "collision" :
-                collision == CollisionStatus::Invalid ? "collision check failed" : "collision check stale";
+                collision == CollisionStatus::Invalid ? "collision check failed" :
+                collision_feedback_fault_ ? "observed collision joint feedback unavailable" : "collision check stale";
             RCLCPP_ERROR(get_node()->get_logger(), "MPC fault: %s; resolve before lifecycle reactivation", reason);
         }
+        // Restored feedback may reveal a real collision while we are holding.
+        // Such a result must never inherit the transient-feedback recovery path.
+        if (collision == CollisionStatus::Collision || collision == CollisionStatus::Invalid)
+            collision_feedback_fault_ = false;
         const auto stop_token = motion_runtime_->stop_request.load();
         const bool action_stop = stop_token != motion_runtime_->stop_release.load();
         bool held = false;
@@ -214,6 +220,7 @@ namespace zephyr::mpc
         sample.profile_tcp_cost_scale = profile.tcp_cost_scale;
         sample.profile_input_cost_scale = profile.input_cost_scale;
         sample.reason = motion_fault_.load();
+        sample.collision_feedback_unavailable = collision_feedback_fault_;
         if (action_stop) sample.state = MotionStatus::STOPPING;
         else if (!valid) {
             sample.state = MotionStatus::FAULT;
@@ -423,6 +430,7 @@ namespace zephyr::mpc
                 std::ignore = interface.get().set_value(ctrl_interfaces_.pd_gains_[1]);
         }
         motion_fault_ = MotionStatus::NONE;
+        collision_feedback_fault_ = false;
         ctrl_comp_->resetMeasuredMotion();
         ctrl_comp_->policy_active_ = false;
         execution_->start();

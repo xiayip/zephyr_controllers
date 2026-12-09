@@ -141,21 +141,43 @@ void MotionActionServer::shutdown() {
 
 void MotionActionServer::streamTarget(const geometry_msgs::msg::PoseStamped& p) {
   if (!runtime_->stream_mode) return;
+  stream_callback_ns_ = motionSteadyNs();
+  ++stream_callbacks_;
   const auto sample = runtime_->samples.read();
-  if (p.header.stamp.sec < 0 || p.header.stamp.nanosec >= 1000000000U) return;
+  // Preserve the last live decision after a latched fault: rejecting subsequent
+  // messages because of that fault must not hide what preceded the timeout.
+  if (!runtime_->active || sample.state == MotionStatus::FAULT) return;
+  const auto reject = [this](const char* reason) { stream_decision_ = reason; };
+  if (!fresh(sample)) return reject("feedback stale/invalid");
+  if (sample.state != MotionStatus::IDLE) return reject("policy not ready");
+  if (stopping_ || runtime_->stopRequested()) return reject("stop pending");
+  if (p.header.stamp.sec < 0 || p.header.stamp.nanosec >= 1000000000U)
+    return reject("invalid stamp");
   const int64_t stamp = rclcpp::Time(p.header.stamp).nanoseconds();
   const double age = (node_->now().nanoseconds() - stamp) * 1e-9;
-  if (!runtime_->active || !fresh(sample) || sample.state != MotionStatus::IDLE ||
-      stopping_ || runtime_->stopRequested() || p.header.frame_id != reference_->referenceFrame() ||
-      stamp <= 0 || age < -0.05 || age > stream_max_age_ || !validPose(p.pose)) return;
+  stream_message_age_ = age;
+  if (p.header.frame_id != reference_->referenceFrame()) return reject("wrong frame");
+  if (stamp <= 0 || age < -0.05 || age > stream_max_age_) return reject("message age");
+  if (!validPose(p.pose)) return reject("invalid pose");
   const auto epoch = runtime_->activation_epoch.load();
-  if (stream_epoch_ == epoch && stamp <= stream_target_stamp_) return;
+  if (stream_epoch_ == epoch && stamp <= stream_target_stamp_) return reject("non-increasing stamp");
   stream_epoch_ = epoch;
   stream_target_ = p;
   stream_target_stamp_ = stamp;
   stream_target_received_ = motionSteadyNs();
-  if (runtime_->stream_enabled.load() && reference_->acceptStreamingPose(p))
+  if (!runtime_->stream_enabled.load()) return reject("awaiting enable");
+  if (reference_->acceptStreamingPose(p)) {
     runtime_->stream_received_ns.store(stream_target_received_);
+    ++stream_commits_;
+    stream_decision_ = "committed";
+  } else reject("reference rejected");
+}
+std::string MotionActionServer::streamDiagnostics(int64_t now) const {
+  std::ostringstream out;
+  out << "; stream callbacks=" << stream_callbacks_ << ", commits=" << stream_commits_
+      << ", callback age=" << (stream_callback_ns_ ? (now-stream_callback_ns_)*1e-9 : -1.)
+      << " s, message age=" << stream_message_age_ << " s, last live decision=" << stream_decision_;
+  return out.str();
 }
 void MotionActionServer::streamEnable(bool enable, std_srvs::srv::SetBool::Response& response) {
   if (enable && !runtime_->stream_mode) {
@@ -363,6 +385,8 @@ void MotionActionServer::tick() {
   }
   status.message = status.state == MotionStatus::INITIALIZING && status.reason == MotionStatus::NONE ?
       "Initializing reference and waiting for a valid MPC policy" : reasonText(status.reason);
+  if (runtime_->stream_enabled.load() && status.state == MotionStatus::IDLE)
+    status.message += streamDiagnostics(now);
   if (handle_) {
     status.goal_id = uuidString(handle_->get_goal_id());
     const auto& g = *handle_->get_goal();
@@ -457,7 +481,7 @@ void MotionActionServer::tick() {
     status.message = "Pose stream timed out: target gap at fault=" +
         std::to_string(runtime_->stream_expired_age_ns.load() * 1e-9) +
         " s, limit=" + std::to_string(runtime_->stream_timeout_ns * 1e-9) +
-        " s, current accepted target age=" + std::to_string(age) + " s";
+        " s, current accepted target age=" + std::to_string(age) + " s" + streamDiagnostics(now);
   }
   if (status.state == MotionStatus::FAULT) {
     if (!reported_fault_ || reported_fault_reason_ != status.reason)

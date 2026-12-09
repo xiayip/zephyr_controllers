@@ -115,7 +115,7 @@ private:
     std::atomic<uint64_t> generation_{0};
 };
 
-enum class CollisionStatus { Pending, Safe, Collision, Invalid, Stale };
+enum class CollisionStatus { Pending, Safe, Collision, Invalid, Stale, FeedbackUnavailable };
 
 /** One atomic word keeps status and observation timestamp coherent. Timestamps
  * are monotonic microseconds, not completion times: rechecking an old observation
@@ -129,13 +129,15 @@ public:
         result_.store((static_cast<uint64_t>(observation_us) << 2) | status,
                       std::memory_order_release);
     }
-    CollisionStatus status(int64_t now_us, int64_t started_us, int64_t timeout_us) const {
+    CollisionStatus status(int64_t now_us, int64_t started_us, int64_t timeout_us,
+                           bool feedback_ready = true) const {
         const auto value = result_.load(std::memory_order_acquire);
-        if (!value) return now_us >= started_us && now_us - started_us <= timeout_us ?
-            CollisionStatus::Pending : CollisionStatus::Stale;
         const auto code = value & 3;
         if (code == 3) return CollisionStatus::Invalid;
         if (code == 2) return CollisionStatus::Collision;
+        const bool starting = now_us >= started_us && now_us - started_us <= timeout_us;
+        if (!feedback_ready) return starting ? CollisionStatus::Pending : CollisionStatus::FeedbackUnavailable;
+        if (!value) return starting ? CollisionStatus::Pending : CollisionStatus::Stale;
         const auto observed = static_cast<int64_t>(value >> 2);
         if (now_us < observed || now_us - observed > timeout_us) return CollisionStatus::Stale;
         return CollisionStatus::Safe;

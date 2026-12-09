@@ -48,6 +48,61 @@ TEST(RuntimeHelpers, AutomaticMotionDeadlineIsFiniteAndExplicitDeadlineIsNeverEx
   EXPECT_GT(motionTimeoutSeconds(0, 100, 0.4), motionTimeoutSeconds(0, 50, 0.4));
 }
 
+TEST(RuntimeHelpers, ReconnectedCollisionFeedbackAllowsOnlyConfirmedInactiveRecovery) {
+  auto feedback = std::make_shared<CollisionJointFeedback>(std::vector<std::string>{"hatch"}, .25);
+  double now = 10.;
+  int64_t steady = 10000000;
+  MotionRuntime runtime;
+  runtime.collision_feedback_ready = [&] { return feedback->fresh(feedback->latest(), now, steady); };
+  runtime.activate();
+  MotionSample sample;
+  sample.activation_epoch = runtime.activation_epoch.load();
+  sample.valid = true;
+  sample.reason = MotionStatus::COLLISION_BLOCKED;
+  sample.collision_feedback_unavailable = true;
+  runtime.samples.tryWrite(sample);
+  runtime.active = false;
+  runtime.stopped_epoch = runtime.activation_epoch.load();
+  sensor_msgs::msg::JointState joints;
+  joints.name = {"hatch"};
+  joints.header.stamp.sec = 10;
+  joints.position = {std::numeric_limits<double>::quiet_NaN()};
+  feedback->receive(joints, now, steady);
+  EXPECT_FALSE(runtime.canReconfigure());
+  // The recorded interruption lasted 1.11 s. Neither elapsed time nor a
+  // duplicate invalid sample authorizes reactivation.
+  now += 1.11; steady += 1110000;
+  EXPECT_FALSE(runtime.canReconfigure());
+  joints.header.stamp.sec = 11; joints.header.stamp.nanosec = 110000000;
+  joints.position = {.02};
+  feedback->receive(joints, now, steady);
+  EXPECT_TRUE(runtime.canReconfigure());
+  runtime.active = true;
+  EXPECT_FALSE(runtime.canReconfigure());
+  runtime.active = false;
+  runtime.stop_request = 1;
+  EXPECT_FALSE(runtime.canReconfigure());
+  runtime.stop_release = 1;
+  runtime.stopped_epoch = 0;
+  EXPECT_FALSE(runtime.canReconfigure());
+  runtime.stopped_epoch = runtime.activation_epoch.load();
+  sample.collision_feedback_unavailable = false; // Real collision/check failure.
+  runtime.samples.tryWrite(sample);
+  EXPECT_FALSE(runtime.canReconfigure());
+  sample.collision_feedback_unavailable = true;
+  sample.valid = false; // Arm feedback must also be valid at handoff.
+  runtime.samples.tryWrite(sample);
+  EXPECT_FALSE(runtime.canReconfigure());
+  sample.valid = true;
+  sample.reason = MotionStatus::SOLVER_FAILED;
+  runtime.samples.tryWrite(sample);
+  EXPECT_FALSE(runtime.canReconfigure());
+  sample.reason = MotionStatus::COLLISION_BLOCKED;
+  runtime.samples.tryWrite(sample);
+  now += .3; steady += 300000;
+  EXPECT_FALSE(runtime.canReconfigure()); // Restored feedback expired again.
+}
+
 TEST(JointInterfaces, PositionWritesAndClearDropsHandlesAndMode) {
   double value = 0.0;
   auto command = std::make_shared<hardware_interface::CommandInterface>(

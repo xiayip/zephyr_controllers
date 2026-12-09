@@ -2,6 +2,18 @@
 #include <mpc_controller/control/JointPositionLimiter.h>
 #include <deque>
 using zephyr::mpc::JointPositionLimiter;
+TEST(JointPositionLimiter, RecordedSleepEncoderReboundDoesNotWidenCommands) {
+  JointPositionLimiter limits;
+  limits.configure({3.},{20.},{0.},{3.63},.15,.01,.01);
+  limits.reset({.000861}); // Last command at the recorded entry failure.
+  ASSERT_TRUE(limits.stepPosition({-.003068},{-.001202},.005071));
+  EXPECT_GE(limits.position[0],0.);
+  EXPECT_LE(limits.position[0],.000861);
+  const auto before = limits.position;
+  EXPECT_FALSE(limits.stepPosition({-.0101},{0.},.005));
+  EXPECT_EQ(limits.position,before);
+  EXPECT_FALSE(limits.stepPosition({NAN},{0.},.005));
+}
 TEST(JointPositionLimiter, NearBoundaryStartConvergesInwardWithoutACommandJump) {
   JointPositionLimiter limits;
   limits.configure({1.,1.},{2.,2.},{0.,-2.},{2.,2.},.15,.01,.003);
