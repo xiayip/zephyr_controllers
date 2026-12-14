@@ -7,6 +7,8 @@ This is a meta-package that groups all custom ROS2 controllers developed for the
 This meta-package includes the following controller packages:
 
 ### Core Controllers
+- **[policy_controller](policy_controller/README.md)** - Timed joint and gripper chunks with exclusive control, observation and stream watchdogs
+- **joint_reference_limiter** - Header-only bounded position and velocity output shared by MPC and policy execution
 - **[mpc_controller](mpc_controller/README.md)** - Fixed-base arm or mobile manipulator MPC integration with predicted robot poses and a target-coordinate RViz panel; consumes unmodified OCS2 libraries
 - **battery_state_broadcaster** - Controller to publish readings of Battery state
 - **dexhand_controller** - Dexterous hand controller

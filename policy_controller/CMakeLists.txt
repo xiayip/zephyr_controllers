@@ -1,0 +1,35 @@
+cmake_minimum_required(VERSION 3.16)
+project(policy_controller LANGUAGES CXX)
+find_package(ament_cmake REQUIRED)
+set(dependencies controller_interface control_msgs diagnostic_msgs hardware_interface
+    joint_reference_limiter pluginlib rcl_interfaces rclcpp rclcpp_lifecycle realtime_tools
+    std_srvs trajectory_msgs urdf)
+foreach(dep IN LISTS dependencies)
+  find_package(${dep} REQUIRED)
+endforeach()
+
+add_library(${PROJECT_NAME} SHARED src/policy_controller.cpp src/executor.cpp)
+target_include_directories(${PROJECT_NAME} PUBLIC
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:include/${PROJECT_NAME}>")
+target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17)
+target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wpedantic)
+ament_target_dependencies(${PROJECT_NAME} ${dependencies})
+pluginlib_export_plugin_description_file(controller_interface policy_controller.xml)
+install(TARGETS ${PROJECT_NAME} EXPORT export_${PROJECT_NAME} LIBRARY DESTINATION lib)
+install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
+install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
+install(FILES README.md DESTINATION share/${PROJECT_NAME})
+ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
+ament_export_dependencies(${dependencies})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  foreach(test_name test_executor test_policy_controller)
+    ament_add_gtest(${test_name} test/${test_name}.cpp)
+    target_link_libraries(${test_name} ${PROJECT_NAME})
+  endforeach()
+  add_executable(policy_replay test/replay/replay.cpp)
+  target_link_libraries(policy_replay ${PROJECT_NAME})
+endif()
+ament_package()

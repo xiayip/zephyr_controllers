@@ -21,6 +21,7 @@
   <exec_depend>normalized_gripper_controller</exec_depend>
   <exec_depend>mock_hatch_controller</exec_depend>
   <exec_depend>teleop_joint_controller</exec_depend>
+  <exec_depend>policy_controller</exec_depend>
   <exec_depend>swerve_drive_controller</exec_depend>
 
   <export>

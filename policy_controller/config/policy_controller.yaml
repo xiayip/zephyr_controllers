@@ -1,0 +1,24 @@
+# Optional overlay. Loading the plugin does not grant control of the robot.
+controller_manager:
+  ros__parameters:
+    policy_controller:
+      type: policy_controller/PolicyController
+
+policy_controller:
+  ros__parameters:
+    joints: [joint1, joint2, joint3, joint4, joint5, joint6]
+    downstream_controller: zephyr_arm_position_adapter
+    gripper_controller: zephyr_arm_gripper_controller
+    gripper_joint: omni_picker_finger_joint
+    gripper_velocity: 0.5
+    gripper_effort: 1.0
+    # Z2 teleop joint limits, in rad/s and rad/s^2. URDF limits still apply.
+    max_velocity: [4.0, 3.0, 3.0, 5.0, 5.0, 5.0]
+    max_acceleration: [24.0, 20.0, 20.0, 40.0, 40.0, 40.0]
+    reference_response_time: 0.01
+    max_tracking_error: 0.15
+    max_target_step: 0.12
+    max_update_period: 0.05
+    startup_timeout: 2.0
+    command_timeout: 0.15
+    max_observation_age: 0.25
