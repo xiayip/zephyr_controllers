@@ -6,7 +6,14 @@ URDF endpoint mapping, per-joint velocity limits and normalized state publicatio
 internally, and accesses the claimed position command and state interfaces
 directly. No additional controller package or command bridge is required.
 Configuration requires exactly two bounded joints, ordered **[hatch, cover]**,
-both backed by `mock_components/GenericSystem`. Real hardware is rejected.
+both backed by `mock_components/GenericSystem` by default. Real hardware is
+rejected. The Z2 Isaac launch explicitly opts in with `use_isaac_sim: true`.
+It requires a model using only `topic_based_ros2_control/TopicBasedSystem`
+components. Both joints must belong to `CargoSystem` and use the dedicated
+`/z2/cargo/isaac_joint_commands` and `/z2/cargo/isaac_joint_states` topics.
+Isaac reports four decimal places. At a joint limit the controller accepts
+the exact rounded endpoint and clamps its reference to the URDF range.
+Settling allows one reporting increment over the entire 150 ms window.
 
 ```yaml
 controller_manager:
@@ -39,6 +46,14 @@ Only one action may execute: another receives `BUSY`. Invalid targets receive
 `INVALID_TARGET`; inactive controllers receive `NOT_READY`. Cancel/timeout holds
 both measured positions. `stop_confirmed` requires stationary, valid mock feedback;
 deactivation returns `STOPPED` without claiming a subsequent stopped measurement.
+
+In Isaac mode the travel ramp, motion deadline, feedback elapsed time and
+150 ms stop confirmation use the controller's simulated time steps. A slow
+renderer therefore consumes only the simulated travel time. The independent
+feedback watchdog uses a steady wall clock, including during a pause. A
+stale action clears its target, and a late servo correction restarts the
+stop confirmation window even after cancellation. GenericSystem retains
+its wall-time deadlines.
 Reactivation holds the current position and never resumes an old goal. Missing
 updates or invalid state return `STATUS_STALE` and clear the old target.
 

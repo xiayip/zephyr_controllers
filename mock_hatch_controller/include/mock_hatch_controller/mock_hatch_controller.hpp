@@ -43,6 +43,7 @@ private:
   void receive_command(Message::SharedPtr message);
   std::vector<std::string> names_;
   std::vector<Joint> joints_;
+  bool isaac_{false}, holding_{false};
   std::atomic<bool> active_{false};
   rclcpp::Subscription<Message>::SharedPtr subscriber_;
   std::shared_ptr<realtime_tools::RealtimePublisher<Message>> state_publisher_;
@@ -60,7 +61,8 @@ private:
   struct Snapshot {
     std::array<double, 2> positions{};
     uint64_t goal{0};
-    double stamp{0.0};
+    double stamp{0.0};  // Always steady time for the independent feedback watchdog.
+    double motion_time{0.0};  // In Isaac, elapsed controller periods in simulation time.
     uint16_t code{RUNNING};
     bool valid{false}, stopped{false};
   };
@@ -86,6 +88,7 @@ private:
   // Only the update thread accesses these while active.
   Command command_;
   Snapshot state_;
+  std::array<double, 2> stable_positions_{};
   double started_{0.0}, stable_since_{0.0};
   uint16_t stopping_{RUNNING};
 };

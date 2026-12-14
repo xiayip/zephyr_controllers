@@ -21,6 +21,7 @@ CB MockHatchController::on_init() {
   auto_declare<std::vector<std::string>>("joints", {});
   auto_declare<std::vector<double>>("closed_positions", {});
   auto_declare<std::string>("action_name", "/hatch/move");
+  auto_declare<bool>("use_isaac_sim", false);
   auto_declare<double>("motion_timeout_sec", 20.0);
   auto_declare<double>("state_timeout_sec", 0.5);
   auto_declare<double>("position_tolerance", 0.001);
@@ -32,17 +33,32 @@ CB MockHatchController::on_configure(const rclcpp_lifecycle::State &) {
   active_.store(false);
   try {
     configure_joints();
+    isaac_ = get_node()->get_parameter("use_isaac_sim").as_bool();
     std::set<std::string> mock_joints;
     for (const auto & hardware : hardware_interface::parse_control_resources_from_urdf(get_robot_description())) {
+      // The topic plugin can also bridge real hardware. Accept it only for a
+      // deliberately selected, all-simulator model and the dedicated cargo bus.
+      if (isaac_ && hardware.hardware_plugin_name != "topic_based_ros2_control/TopicBasedSystem") {
+        throw std::invalid_argument("Isaac mode requires only topic-based simulation systems");
+      }
       for (const auto & joint : hardware.joints) {
         if (std::find(names_.begin(), names_.end(), joint.name) == names_.end()) { continue; }
-        if (hardware.hardware_plugin_name != "mock_components/GenericSystem") {
+        if (isaac_) {
+          const auto & params = hardware.hardware_parameters;
+          if (hardware.name != "CargoSystem" ||
+              params.at("joint_commands_topic") != "/z2/cargo/isaac_joint_commands" ||
+              params.at("joint_states_topic") != "/z2/cargo/isaac_joint_states") {
+            throw std::invalid_argument("Unexpected Isaac cargo hardware: " + hardware.name);
+          }
+        } else if (hardware.hardware_plugin_name != "mock_components/GenericSystem") {
           throw std::invalid_argument("MockHatchController requires GenericSystem: " + joint.name);
         }
-        mock_joints.insert(joint.name);
+        if (!mock_joints.insert(joint.name).second) {
+          throw std::invalid_argument("Duplicate simulated door joint: " + joint.name);
+        }
       }
     }
-    if (mock_joints.size() != 2) { throw std::invalid_argument("Both door joints must belong to GenericSystem"); }
+    if (mock_joints.size() != 2) { throw std::invalid_argument("Both simulated door joints are required"); }
     timeout_ = get_node()->get_parameter("motion_timeout_sec").as_double();
     state_timeout_ = get_node()->get_parameter("state_timeout_sec").as_double();
     tolerance_ = get_node()->get_parameter("position_tolerance").as_double();
@@ -83,11 +99,13 @@ CB MockHatchController::on_activate(const rclcpp_lifecycle::State &) {
   input_.initRT(command_);
   state_ = Snapshot{};
   state_.stamp = now();
+  state_.motion_time = isaac_ ? 0.0 : state_.stamp;
   state_.valid = true;
   for (std::size_t i = 0; i < 2; ++i) {
     state_.positions[i] = (joints_[i].measured - joints_[i].closed) / (joints_[i].open - joints_[i].closed);
+    stable_positions_[i] = joints_[i].measured;
   }
-  stable_since_ = state_.stamp;
+  stable_since_ = started_ = state_.motion_time;
   stopping_ = RUNNING;
   snapshot_.set(state_);
   active_.store(true);
@@ -166,7 +184,7 @@ void MockHatchController::accepted(std::shared_ptr<Goal> goal) {
   if (error != Result::OK) { complete(goal, error, state); return; }
   goal_ = goal;
   goal_sequence_ = ++next_sequence_;
-  goal_started_ = now();
+  goal_started_ = isaac_ ? state.motion_time : now();
   Command command;
   command.sequence = command.goal = goal_sequence_;
   command.targets.fill(request->position);
@@ -228,7 +246,20 @@ void MockHatchController::monitor() {
     goal_.reset();
     return;
   }
-  if (state.goal == goal_sequence_ && state.code != RUNNING) {
+  // An accepted cancel can arrive between the last successful update and
+  // this timer. Wait for the queued hold itself to reach a confirmed stop.
+  const bool cancel_pending = isaac_ && goal_->is_canceling() && state.code != Result::CANCELED;
+  if (state.goal == goal_sequence_ && state.code != RUNNING && !cancel_pending) {
+    // Retain the simulated setpoint after success without reusing the action
+    // deadline if the body is disturbed later. Never overwrite a queued cancel.
+    if (isaac_ && state.code == Result::OK && next_sequence_ == goal_sequence_ &&
+        !goal_->is_canceling()) {
+      Command maintain;
+      maintain.sequence = ++next_sequence_;
+      maintain.targets.fill(goal_->get_goal()->position);
+      maintain.move = true;
+      input_.writeFromNonRT(maintain);
+    }
     complete(goal_, state.code, state);
     goal_.reset();
     return;
@@ -239,14 +270,19 @@ void MockHatchController::monitor() {
   feedback->position_valid = true;
   feedback->controller_state = 2;
   feedback->synchronization_error = 0.0f;
-  feedback->elapsed_sec = static_cast<float>(now() - goal_started_);
+  feedback->elapsed_sec = static_cast<float>((isaac_ ? state.motion_time : now()) - goal_started_);
   goal_->publish_feedback(feedback);
 }
 
 RT MockHatchController::update(const rclcpp::Time &, const rclcpp::Duration & period) {
   if (!active_.load()) { return RT::OK; }
+  // Repeated calls while /clock is paused are not new feedback. The wall
+  // timer must still abort a pending goal and clear its target on a stall.
+  if (isaac_ && period.nanoseconds() == 0) { return RT::OK; }
   const double stamp = now();
-  if (!read_positions()) {
+  const bool read_ok = read_positions();
+  if (!read_ok || (isaac_ && period.nanoseconds() < 0)) {
+    if (read_ok) { write_positions(nullptr, 0.0); }
     state_.valid = state_.stopped = false;
     state_.code = Result::STATUS_STALE;
     state_.stamp = stamp;
@@ -257,36 +293,55 @@ RT MockHatchController::update(const rclcpp::Time &, const rclcpp::Duration & pe
   for (std::size_t i = 0; i < 2; ++i) {
     const auto & joint = joints_[i];
     const double p = (joint.measured - joint.closed) / (joint.open - joint.closed);
-    stationary = stationary && std::abs(p - state_.positions[i]) <= 1e-6;
+    // Isaac quantizes to 0.0001 rad. Compare to the start of the settling
+    // window so a slow, one-tick-per-sample motion cannot qualify as stopped.
+    stationary = stationary && (isaac_ ?
+      std::abs(joint.measured - stable_positions_[i]) <= 0.000100001 :
+      std::abs(p - state_.positions[i]) <= 1e-6);
     state_.positions[i] = p;
   }
-  if (!stationary || stamp - state_.stamp > state_timeout_) { stable_since_ = stamp; }
+  const bool reset_window = !stationary || stamp - state_.stamp > state_timeout_;
   state_.stamp = stamp;
+  // The travel ramp below consumes these same simulated periods. Slow
+  // rendering must not spend the motion timeout or settle a moving door.
+  state_.motion_time = isaac_ ? state_.motion_time + period.seconds() : stamp;
   state_.valid = true;
   const auto incoming = *input_.readFromRT();
+  if (reset_window || incoming.sequence != command_.sequence) {
+    stable_since_ = state_.motion_time;
+    for (std::size_t i = 0; i < 2; ++i) { stable_positions_[i] = joints_[i].measured; }
+  }
   if (incoming.sequence != command_.sequence) {
     command_ = incoming;
     state_.goal = command_.goal;
     state_.code = RUNNING;
-    started_ = stable_since_ = stamp;
+    started_ = state_.motion_time;
     stopping_ = command_.move ? RUNNING : command_.stop_code;
   }
-  state_.stopped = stamp - stable_since_ >= 0.15;
+  state_.stopped = state_.motion_time - stable_since_ >= 0.15;
+  const bool at_target =
+    std::abs(state_.positions[0] - command_.targets[0]) <= tolerance_ &&
+    std::abs(state_.positions[1] - command_.targets[1]) <= tolerance_;
+  // A residual servo correction invalidates the old stop snapshot even
+  // after cancellation or timeout. Keep holding until it settles again.
+  if (isaac_ && command_.goal && (!state_.stopped || (state_.code == Result::OK && !at_target))) {
+    state_.code = RUNNING;
+  }
   if (command_.goal && state_.code == RUNNING) {
-    if (stopping_ == RUNNING && stamp - started_ >= timeout_) {
+    if (stopping_ == RUNNING && state_.motion_time - started_ >= timeout_) {
       stopping_ = Result::TIMEOUT;
-      stable_since_ = stamp;
+      stable_since_ = state_.motion_time;
       state_.stopped = false;
     }
     if (state_.stopped) {
       if (stopping_ != RUNNING) { state_.code = stopping_; }
-      else if (std::abs(state_.positions[0] - command_.targets[0]) <= tolerance_ &&
-               std::abs(state_.positions[1] - command_.targets[1]) <= tolerance_) {
-        state_.code = Result::OK;
-      }
+      else if (at_target) { state_.code = Result::OK; }
     }
   }
-  const bool move = command_.move && state_.code == RUNNING && stopping_ == RUNNING;
+  // Keep a successful simulated servo at its target. Do not integrate its
+  // small measured offset back into the next command on every update.
+  const bool move = command_.move && stopping_ == RUNNING &&
+    (state_.code == RUNNING || (isaac_ && state_.code == Result::OK));
   if (!write_positions(move ? command_.targets.data() : nullptr, period.seconds())) {
     state_.valid = state_.stopped = false;
     state_.code = Result::INTERNAL_ERROR;

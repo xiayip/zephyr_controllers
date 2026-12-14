@@ -70,7 +70,13 @@ bool MockHatchController::assign_joints() {
 bool MockHatchController::read_positions() {
   for (auto & joint : joints_) {
     const auto q = state_interfaces_[joint.state_index].get_optional();
-    if (!q || !std::isfinite(*q) || *q < joint.lower-1e-9 || *q > joint.upper+1e-9) { return false; }
+    if (!q || !std::isfinite(*q)) { return false; }
+    if (*q < joint.lower-1e-9 || *q > joint.upper+1e-9) {
+      // IsaacReadJointState reports 4 decimal places, e.g. -pi/2 as -1.5708.
+      // Accept only that exact rounded endpoint, never a wider position range.
+      const double limit = *q < joint.lower ? joint.lower : joint.upper;
+      if (!isaac_ || std::abs(*q - std::round(limit * 1e4) / 1e4) > 1e-9) { return false; }
+    }
     joint.measured = std::clamp(*q, joint.lower, joint.upper);
   }
   return true;
@@ -80,7 +86,9 @@ bool MockHatchController::write_positions(const double * targets, double dt) {
   for (std::size_t i = 0; i < joints_.size(); ++i) {
     auto & joint = joints_[i];
     if (!targets) {
-      joint.reference = joint.measured;  // Hold also clears the old target.
+      // On cancellation or timeout, latch the measured pose once in Isaac.
+      // Lifecycle calls (dt == 0) always replace the reference.
+      if (!isaac_ || !holding_ || dt == 0.0) { joint.reference = joint.measured; }
     } else if (std::isfinite(dt) && dt > 0) {
       const double target = joint.closed + targets[i]*(joint.open-joint.closed);
       const double step = joint.velocity*std::min(dt, 0.1);
@@ -89,6 +97,7 @@ bool MockHatchController::write_positions(const double * targets, double dt) {
     }
     if (!command_interfaces_[joint.command_index].set_value(joint.reference)) { return false; }
   }
+  holding_ = !targets;
   return true;
 }
 
