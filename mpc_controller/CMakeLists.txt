@@ -19,7 +19,7 @@ find_package(pinocchio REQUIRED)
 find_package(Boost CONFIG REQUIRED)
 set(controller_dependencies
   pluginlib controller_interface hardware_interface ament_index_cpp
-  rclcpp rclcpp_lifecycle rclcpp_action rcl_interfaces zephyr_msgs cartesian_reference
+  rclcpp rclcpp_lifecycle rclcpp_action rcl_interfaces zephyr_msgs cartesian_reference joint_reference_limiter
   geometry_msgs nav_msgs sensor_msgs std_msgs std_srvs visualization_msgs realtime_tools urdf
   tf2 tf2_ros tf2_geometry_msgs moveit_msgs
   ocs2_core ocs2_oc ocs2_mpc ocs2_ddp ocs2_msgs ocs2_mobile_manipulator
@@ -99,6 +99,7 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_controller_configuration rclcpp rclcpp_lifecycle)
   ament_add_gtest(test_joint_position_limiter test/test_joint_position_limiter.cpp)
   target_include_directories(test_joint_position_limiter PRIVATE include)
+  ament_target_dependencies(test_joint_position_limiter joint_reference_limiter)
   target_compile_features(test_joint_position_limiter PRIVATE cxx_std_17)
   ament_add_gtest(test_stream_watchdog test/test_stream_watchdog.cpp)
   target_include_directories(test_stream_watchdog PRIVATE include)
