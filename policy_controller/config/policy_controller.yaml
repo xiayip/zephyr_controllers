@@ -1,4 +1,4 @@
-# Optional overlay. Loading the plugin does not grant control of the robot.
+# Z2 bringup and the ACT task use this file to load the controller inactive.
 controller_manager:
   ros__parameters:
     policy_controller:
@@ -6,6 +6,8 @@ controller_manager:
 
 policy_controller:
   ros__parameters:
+    # Jazzy spawner -p reads this section when the manager was started without the overlay.
+    type: policy_controller/PolicyController
     joints: [joint1, joint2, joint3, joint4, joint5, joint6]
     downstream_controller: zephyr_arm_position_adapter
     gripper_controller: zephyr_arm_gripper_controller

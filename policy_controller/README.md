@@ -1,7 +1,8 @@
 # policy_controller
 
-Z2 的 ROS 2 Jazzy 策略执行插件。加载类型为 `policy_controller/PolicyController`，样例配置见
-[config/policy_controller.yaml](config/policy_controller.yaml)。配置仅供显式加载，默认整机 launch 不启动策略。
+Z2 的 ROS 2 Jazzy 策略执行插件。整机启动默认使用
+[config/policy_controller.yaml](config/policy_controller.yaml) 将 `policy_controller/PolicyController`
+加载为 `inactive`，不启动推理也不接管控制。可用 `load_policy_controller:=false` 跳过预加载。
 推理、图像同步、反归一化、场景检查和任务收尾由上层负责。
 
 ## 接口与时钟
