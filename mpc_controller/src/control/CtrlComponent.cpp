@@ -9,7 +9,8 @@
 #include "ClearanceCost.h"
 #include <mpc_controller/preset/PresetReference.h>
 #include <fstream>
-#include <sstream>
+#include <iterator>
+#include <utility>
 
 #include <mpc_controller/runtime/ThreadScheduling.h>
 #include <ocs2_core/thread_support/ThreadPool.h>
@@ -22,7 +23,6 @@
 #include <ocs2_core/penalties/penalties/ThresholdRelaxedBarrierPenalty.h>
 #include <ocs2_mpc/MPC_MRT_Interface.h>
 #include <ocs2_ros_interfaces/common/RosMsgConversions.h>
-#include <ocs2_ddp/GaussNewtonDDP_MPC.h>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
@@ -30,7 +30,6 @@
 #include <boost/property_tree/ptree.hpp>
 #include <exception>
 #include <cstdlib>
-#include <type_traits>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -97,12 +96,6 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
                                  std::shared_ptr<MotionRuntime> motion_runtime, GripperConfig gripper)
         : node_(node), ctrl_interfaces_(ctrl_interfaces), gripper_(std::move(gripper)), motion_runtime_(std::move(motion_runtime))
     {
-        // Match ControllerInterface::auto_declare, including predeclared overrides.
-        const auto auto_declare = [this](const std::string& name, const auto& value) {
-            using Value = std::decay_t<decltype(value)>;
-            return node_->has_parameter(name) ? node_->get_parameter(name).get_value<Value>()
-                                             : node_->declare_parameter<Value>(name, value);
-        };
         // Keep explicit migration errors for old YAML, never silently run the
         // former command-as-observation substitution or invent a delay model.
         if (auto_declare("cached_ob_state", false) || auto_declare("hardware_latency", 0.0) != 0.0)
@@ -166,43 +159,11 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
 
         robot_name_ = auto_declare("robot_name", std::string("cr5"));
         mobile_base_enabled_ = auto_declare("mobile_base_enabled", false);
-        const std::string base_odom_frame = auto_declare("base_odom_frame", std::string("odom"));
-        base_odom_frame_ = base_odom_frame;
+        base_odom_frame_ = auto_declare("base_odom_frame", std::string("odom"));
         const std::string base_odom_topic = auto_declare(
             "base_odom_topic", std::string("/ranger_mini_controller/odom"));
         const std::string base_cmd_topic = auto_declare("base_cmd_topic", std::string("/cmd_vel"));
-        base_linear_start_threshold_ = auto_declare("base_linear_start_threshold", 0.03);
-        base_linear_stop_threshold_ = auto_declare("base_linear_stop_threshold", 0.015);
-        base_angular_start_threshold_ = auto_declare("base_angular_start_threshold", 0.04);
-        base_angular_stop_threshold_ = auto_declare("base_angular_stop_threshold", 0.02);
-        const auto base_command_profile = auto_declare("base_command_profile", std::string("omni"));
-        base_max_linear_speed_ = auto_declare("base_max_linear_speed", 0.0);
-        base_max_angular_speed_ = auto_declare("base_max_angular_speed", 0.0);
-        BaseKinematics base_kinematics;
-        base_kinematics.backend = BaseKinematics::parseBackend(base_command_profile);
-        base_kinematics.mobile = mobile_base_enabled_;
-        base_kinematics.wheel_base = auto_declare("base_wheel_base", 0.494);
-        base_kinematics.max_steering_angle = auto_declare("base_max_steering_angle", 0.698);
-        base_kinematics.command_deadzone = auto_declare("base_command_deadzone", 0.001);
-        base_kinematics.ackermann_penalty = auto_declare("base_ackermann_penalty", 1000.0);
-        base_kinematics.validate();
-        if (!std::isfinite(base_max_linear_speed_) || base_max_linear_speed_ < 0.0 ||
-            !std::isfinite(base_max_angular_speed_) || base_max_angular_speed_ < 0.0)
-        {
-            throw std::runtime_error("Invalid base command profile or speed limits");
-        }
-        if (!std::isfinite(base_linear_start_threshold_) ||
-            !std::isfinite(base_linear_stop_threshold_) ||
-            !std::isfinite(base_angular_start_threshold_) ||
-            !std::isfinite(base_angular_stop_threshold_) ||
-            base_linear_stop_threshold_ < 0.0 ||
-            base_linear_start_threshold_ <= base_linear_stop_threshold_ ||
-            base_angular_stop_threshold_ < 0.0 ||
-            base_angular_start_threshold_ <= base_angular_stop_threshold_)
-        {
-            throw std::runtime_error(
-                "Base command start thresholds must be greater than nonnegative stop thresholds");
-        }
+        const auto base_kinematics = configureBaseKinematics();
         planning_urdf_path_ = auto_declare("planning_urdf_path", std::string(""));
         future_time_offset_ = auto_declare("future_time_offset", 1.0);
         if (!std::isfinite(future_time_offset_) || future_time_offset_ < 0.0)
@@ -223,15 +184,10 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         const std::string urdf_file = resolvePlanningUrdfPath();
 
         // Frame params: YAML overrides task.info defaults; applied in-memory into Interface.
-        const auto info_frames = loadInfoFrameDefaults(task_file);
-        const std::string base_frame =
-            auto_declare("base_frame", info_frames.baseFrame);
-        const std::string tcp_ee_frame =
-            auto_declare("tcp_ee_frame", info_frames.eeFrame);
+        const auto defaults = loadInfoFrameDefaults(task_file);
         FrameOverrides frame_overrides;
-        frame_overrides.baseFrame = base_frame;
-        frame_overrides.eeFrame = tcp_ee_frame;
-
+        frame_overrides.baseFrame = auto_declare("base_frame", defaults.baseFrame);
+        frame_overrides.eeFrame = auto_declare("tcp_ee_frame", defaults.eeFrame);
         interface_ = std::make_shared<MobileManipulatorInterface>(
             task_file, lib_folder, urdf_file, frame_overrides);
 
@@ -270,104 +226,11 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             throw std::runtime_error("mpc_controller supports one TCP; disable dualArmMode");
         }
 
-        // The state/input model is scalar arm joints with an optional planar
-        // base prefix. Fail configuration rather than silently permuting DoFs.
         const auto& model = interface_->getPinocchioInterface().getModel();
         const auto& info = interface_->getManipulatorModelInfo();
         const size_t controlled_count = joint_names_.size() + (gripper_.enabled() ? 1 : 0);
-        if (model.nq != static_cast<int>(controlled_count + base_state_offset_) ||
-            model.nv != model.nq || info.stateDim != static_cast<size_t>(model.nq) ||
-            info.inputDim != static_cast<size_t>(model.nv))
-            throw std::runtime_error("MPC requires scalar arm joints and matching state/input model dimensions");
-        for (size_t i = 0; i < joint_names_.size(); ++i)
-        {
-            const auto id = model.getJointId(joint_names_[i]);
-            if (id == 0 || id >= model.joints.size())
-                throw std::runtime_error("Arm joint missing from MPC model: " + joint_names_[i]);
-            const auto& joint = model.joints[id];
-            if (joint.nq() != 1 || joint.nv() != 1 || joint.idx_q() != static_cast<int>(i + base_state_offset_) ||
-                joint.idx_v() != joint.idx_q())
-                throw std::runtime_error("Configured joints must follow the MPC model DoF order: " + joint_names_[i]);
-            arm_torque_indices_.push_back(joint.idx_v());
-        }
-        arm_torques_ = vector_t::Zero(joint_names_.size());
-        if (gripper_.enabled()) {
-            const auto id = model.getJointId(gripper_.joint);
-            gripper_index_ = joint_names_.size() + base_state_offset_;
-            if (id == 0 || id >= model.joints.size() || model.joints[id].nq() != 1 ||
-                model.joints[id].idx_q() != gripper_index_ || model.joints[id].idx_v() != gripper_index_ ||
-                model.lowerPositionLimit[gripper_index_] != 0 || model.upperPositionLimit[gripper_index_] != 1)
-                throw std::runtime_error("Gripper must be the final independent normalized [0,1] model coordinate");
-            if (interface_->isSelfCollisionEnabled() || interface_->isEnvironmentCollisionEnabled())
-                throw std::runtime_error("Gripper collision avoidance is not yet validated; disable selfCollision/environmentCollision for this mock milestone");
-            if (!mock_debug_enabled_)
-                throw std::runtime_error("Optimized gripper is mock-only until actuator tracking and collision geometry are validated");
-            std::vector<std::string> fixed;
-            loadData::loadStdVector<std::string>(task_file, "model_information.removeJoints", fixed, false);
-            std::ifstream file(urdf_file);
-            std::stringstream xml; xml << file.rdbuf();
-            gripper_mimic_ = readMimicRelations(xml.str());
-            // This milestone supports one gripper, not arbitrary mimic actuators.
-            for (const auto& relation : gripper_mimic_)
-                if (relation.source != gripper_.joint ||
-                    std::find(fixed.begin(), fixed.end(), relation.joint) != fixed.end())
-                    throw std::runtime_error("Gripper mimic must follow its independent closure and not be removed");
-            gripper_geometry_ = makeMimicGeometry(xml.str(), mobile_base_enabled_, fixed);
-            const auto& geometry = gripper_geometry_->getModel();
-            const auto tcp = geometry.getFrameId(info.eeFrame);
-            if (tcp >= geometry.frames.size()) throw std::runtime_error("Missing TCP geometry frame");
-            // Upstream TCP costs use fixed mimic fingers. Never silently use a
-            // fingertip TCP whose position would depend on the omitted coupling.
-            for (auto j = geometry.frames[tcp].parentJoint; j != 0; j = geometry.parents[j])
-                for (const auto& relation : gripper_mimic_)
-                    if (geometry.names[j] == relation.joint)
-                        throw std::runtime_error("Optimized gripper currently requires a TCP independent of mimic fingers");
-        }
-        const auto observed_joints = auto_declare("collision_check.observed_joints", std::vector<std::string>{});
-        const auto observed_topic = auto_declare("collision_check.joint_state_topic", std::string("/joint_states"));
-        const auto observed_timeout = auto_declare("collision_check.joint_state_timeout", 0.25);
-        if (!observed_joints.empty()) {
-            if (!interface_->isSelfCollisionEnabled() || observed_topic.empty())
-                throw std::invalid_argument("Observed joints require self-collision geometry and a JointState topic");
-            std::ifstream file(urdf_file); std::stringstream xml; xml << file.rdbuf();
-            std::vector<std::string> fixed;
-            loadData::loadStdVector<std::string>(task_file, "model_information.removeJoints", fixed, false);
-            observed_collision_model_ = std::make_shared<ObservedCollisionModel>(
-                interface_->getPinocchioInterface(), xml.str(), mobile_base_enabled_, fixed, observed_joints);
-            std::vector<std::pair<std::string, std::string>> pairs;
-            std::vector<std::pair<size_t, size_t>> objects;
-            loadData::loadStdVectorOfPair(task_file, "selfCollision.collisionLinkPairs", pairs, false);
-            loadData::loadStdVectorOfPair(task_file, "selfCollision.collisionObjectPairs", objects, false);
-            if (pairs.empty() || !objects.empty())
-                throw std::invalid_argument("Observed collision geometry requires named collision link pairs");
-            observed_collision_geometry_.emplace(observed_collision_model_->pin, pairs);
-            const auto convex_count = accelerateConvexCollisionMeshes(observed_collision_geometry_->getGeometryModel());
-            RCLCPP_INFO(node_->get_logger(), "Collision geometry: %zu validated convex meshes accelerated", convex_count);
-            if (observed_collision_geometry_->getNumCollisionPairs() < pairs.size())
-                throw std::invalid_argument("Observed collision links have missing geometry or duplicate pairs");
-            // The Z2 fixed-arm profiles share this observed model across
-            // ready/teleop changes. Do not build a second URDF or BVH.
-            if (!mobile_base_enabled_ && observed_collision_model_->pin.getUrdfModelPtr()->getName() == "z2" &&
-                std::find(observed_joints.begin(), observed_joints.end(), "cargo_hatch_joint") != observed_joints.end()) {
-                preset_scene_ = preset::makeScene(observed_collision_model_, *observed_collision_geometry_,
-                    joint_names_, observed_joints, xml.str(), preset::presetSemantics("z2_bringup"));
-                preset_joint_topic_ = observed_topic;
-                RCLCPP_INFO(node_->get_logger(), "Z2 preset reference uses the MPC observed collision model");
-            }
-            observed_collision_monitor_ = std::make_unique<CollisionProximity>(
-                *observed_collision_geometry_, interface_->getSelfCollisionMinimumDistance() + 1e-6);
-            collision_joint_feedback_ = std::make_shared<CollisionJointFeedback>(observed_joints, observed_timeout);
-            if (motion_runtime_) motion_runtime_->collision_feedback_ready =
-                [feedback = collision_joint_feedback_, clock = node_->get_clock()] {
-                    const auto sample = feedback->latest();
-                    return feedback->fresh(sample, clock->now().seconds(), steadyMicroseconds());
-                };
-            collision_joint_subscription_ = node_->create_subscription<sensor_msgs::msg::JointState>(
-                observed_topic, rclcpp::SensorDataQoS().keep_last(1),
-                [feedback = collision_joint_feedback_, clock = node_->get_clock()](sensor_msgs::msg::JointState::ConstSharedPtr message) {
-                    feedback->receive(*message, clock->now().seconds(), steadyMicroseconds());
-                });
-        }
+        configureControlledJoints(controlled_count, urdf_file, task_file);
+        configureObservedCollision(urdf_file, task_file);
         measured_motion_.configure(joint_names_.size(), mobile_base_enabled_, gripper_.enabled());
         if (interface_->isSelfCollisionEnabled() && collision_check_timeout_ < 2.0 * visualization_period_sec_)
             throw std::runtime_error("collision_check_timeout must cover at least two collision worker periods (prediction_publish_hz)");
@@ -399,8 +262,7 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         {
             zephyr::mpc_visualization::mpc_visualizer_config viz_cfg;
             viz_cfg.urdf_file = urdf_file;
-            const auto& minfo = interface_->getManipulatorModelInfo();
-            viz_cfg.base_frame = minfo.baseFrame;
+            viz_cfg.base_frame = info.baseFrame;
             viz_cfg.prediction_visualization_enabled = prediction_visualization_enabled_;
             viz_cfg.ghost_interval = prediction_ghost_interval_;
             viz_cfg.ghost_count = static_cast<size_t>(prediction_ghost_count_);
@@ -408,8 +270,8 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             viz_cfg.control_period = 1.0 / std::max<int64_t>(1, node_->get_parameter("update_rate").as_int());
             // The mobile-manipulator state contains odometry x/y/yaw, so Pinocchio
             // FK produces world/odom coordinates rather than base-local coordinates.
-            viz_cfg.visualization_frame = mobile_base_enabled_ ? base_odom_frame : minfo.baseFrame;
-            viz_cfg.tcp_ee_frame = minfo.eeFrame;
+            viz_cfg.visualization_frame = mobile_base_enabled_ ? base_odom_frame_ : info.baseFrame;
+            viz_cfg.tcp_ee_frame = info.eeFrame;
             viz_cfg.self_collision_enabled = interface_->isSelfCollisionEnabled();
             if (auto geo = observed_collision_geometry_ ? std::make_unique<PinocchioGeometryInterface>(*observed_collision_geometry_) : interface_->getPinocchioGeometryInterface())
             {
@@ -426,22 +288,10 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         visualizer_->setPosePublishPeriod(dds_publish_period_sec_);
         RCLCPP_INFO(node_->get_logger(), "Future sample offset: %.2f control cycles", future_time_offset_);
 
-        auto_declare("movel_duration", 2.0);
-        auto_declare("movel_sample_interval", 0.04);
-        auto_declare("movel_max_linear_velocity", 0.3);
-        auto_declare("movel_max_linear_acceleration", 1.0);
-        auto_declare("movel_max_linear_jerk", 2.0);
-        auto_declare("movel_max_angular_velocity", 1.0);
-        auto_declare("movel_max_angular_acceleration", 2.0);
-        auto_declare("movel_max_angular_jerk", 4.0);
-        auto_declare("movel_continuous_max_deviation", 0.0);
-        auto_declare("movel_continuous_local_timing", false);
-
+        // TcpReferenceManager owns the MoveL defaults and their validation.
         pose_reference_manager_ = std::make_shared<TcpReferenceManager>(
             interface_->getReferenceManagerPtr(),
-            mobile_base_enabled_ ? base_odom_frame : interface_->getManipulatorModelInfo().baseFrame,
-            interface_->getManipulatorModelInfo().eeFrame,
-            interface_->getManipulatorModelInfo().inputDim);
+            mobile_base_enabled_ ? base_odom_frame_ : info.baseFrame, info.eeFrame, info.inputDim);
         auto controlled_joints = joint_names_;
         if (gripper_.enabled()) controlled_joints.push_back(gripper_.joint);
         pose_reference_manager_->configureWholeBody(mobile_base_enabled_, controlled_joints,
@@ -454,18 +304,14 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         if (configuration.streaming() && !motion_runtime_)
             throw std::invalid_argument("pose_stream requires the controller runtime gate");
         if (bounded_position_output_) {
-            const auto lower = model.lowerPositionLimit, upper = model.upperPositionLimit;
-            position_limiter_.configure(configuration.max_velocity, configuration.max_acceleration,
-                std::vector<double>(lower.data(), lower.data()+lower.size()),
-                std::vector<double>(upper.data(), upper.data()+upper.size()),
-                configuration.max_tracking_error, configuration.reference_response_time,
-                configuration.position_limit_tolerance);
-            limiter_measured_.resize(joint_names_.size()); limiter_target_.resize(joint_names_.size());
+            limiter_measured_.resize(joint_names_.size());
+            limiter_target_.resize(joint_names_.size());
         }
         runtime_profile_ = std::make_shared<RuntimeMotionProfile>(RuntimeProfileConfig{}, base_kinematics);
         pose_reference_manager_->setRuntimeProfile(runtime_profile_);
         // Extend a copy of the upstream problem through public APIs only.
-        auto problem = interface_->getOptimalControlProblem();
+        problem_template_ = std::make_unique<OptimalControlProblem>(interface_->getOptimalControlProblem());
+        auto& problem = *problem_template_;
         if (observed_collision_model_) {
             if (!dynamic_cast<MobileManipulatorPreComputation*>(problem.preComputationPtr.get()))
                 throw std::invalid_argument("Observed collision joints require precomputed kinematics");
@@ -490,44 +336,19 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
                 std::move(exact), observed_collision_geometry_ ? *observed_collision_geometry_ : *interface_->getPinocchioGeometryInterface(),
                 interface_->getSelfCollisionActivationDistance()));
         }
-        problem_template_ = std::make_unique<OptimalControlProblem>(problem);
         auto_declare("solver_config_file", std::string(""));
-        collision_check_enabled_ = auto_declare("collision_check.enabled", interface_->isSelfCollisionEnabled());
-        if (collision_check_enabled_ && !interface_->isSelfCollisionEnabled())
-            throw std::invalid_argument("collision_check.enabled requires model collision geometry");
-        if (!collision_check_enabled_ && interface_->isSelfCollisionEnabled())
-            problem.stateSoftConstraintPtr->extract("selfCollision");
-        decorateProblem(problem, runtime_profile_, mobile_base_enabled_, info.stateDim, info.inputDim);
-        problem.stateCostPtr->add("wholeBodyReference",
-            std::make_unique<WholeBodyStateCost>(pose_reference_manager_->wholeBodyReference()));
-        problem.finalCostPtr->add("wholeBodyReference",
-            std::make_unique<WholeBodyStateCost>(pose_reference_manager_->wholeBodyReference()));
-        prepareThreadIsolation();
-        mpc_ = std::make_unique<GaussNewtonDDP_MPC>(
-            interface_->mpcSettings(),
-            interface_->ddpSettings(),
-            interface_->getRollout(),
-            problem,
-            interface_->getInitializer());
-        ocs2::ThreadPool::setLaunchWorkerCpuAffinity({});
-
-        mpc_mrt_interface_ = std::make_unique<MPC_MRT_Interface>(*mpc_);
-        mpc_mrt_interface_->addMrtObserver(runtime_profile_);
-
-        mpc_->getSolverPtr()->setReferenceManager(pose_reference_manager_);
-        mpc_->getSolverPtr()->addSynchronizedModule(runtime_profile_);
+        auto_declare("collision_check.enabled", interface_->isSelfCollisionEnabled());
 
         observation_.state = interface_->getInitialState();
-        observation_.input = vector_t::Zero(interface_->getManipulatorModelInfo().inputDim);
+        observation_.input = vector_t::Zero(info.inputDim);
         observation_.time = 0.0;
         observation_candidate_ = observation_.state;
         measured_observation_ = observation_;
 
-        if (!node_->get_parameter("solver_config_file").as_string().empty()) {
-            pending_configuration_ = prepareRuntimeConfiguration({});
-            applyPendingRuntimeConfiguration();
-            allowRuntimeConfiguration();
-        }
+        // Build only the selected solver, using the same path as an inactive profile change.
+        pending_configuration_ = prepareRuntimeConfiguration({});
+        applyPendingRuntimeConfiguration();
+        allowRuntimeConfiguration();
         freezeInitializationParameters();
         parameter_callback_handle_ = node_->add_on_set_parameters_callback(
             [this](const std::vector<rclcpp::Parameter>& parameters) {
@@ -540,6 +361,148 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
     }
 
     CtrlComponent::~CtrlComponent() { stopVisualizationThread(); }
+
+    BaseKinematics CtrlComponent::configureBaseKinematics()
+    {
+        base_linear_start_threshold_ = auto_declare("base_linear_start_threshold", 0.03);
+        base_linear_stop_threshold_ = auto_declare("base_linear_stop_threshold", 0.015);
+        base_angular_start_threshold_ = auto_declare("base_angular_start_threshold", 0.04);
+        base_angular_stop_threshold_ = auto_declare("base_angular_stop_threshold", 0.02);
+        const auto base_command_profile = auto_declare("base_command_profile", std::string("omni"));
+        base_max_linear_speed_ = auto_declare("base_max_linear_speed", 0.0);
+        base_max_angular_speed_ = auto_declare("base_max_angular_speed", 0.0);
+        BaseKinematics base_kinematics;
+        base_kinematics.backend = BaseKinematics::parseBackend(base_command_profile);
+        base_kinematics.mobile = mobile_base_enabled_;
+        base_kinematics.wheel_base = auto_declare("base_wheel_base", 0.494);
+        base_kinematics.max_steering_angle = auto_declare("base_max_steering_angle", 0.698);
+        base_kinematics.command_deadzone = auto_declare("base_command_deadzone", 0.001);
+        base_kinematics.ackermann_penalty = auto_declare("base_ackermann_penalty", 1000.0);
+        base_kinematics.validate();
+        if (!std::isfinite(base_max_linear_speed_) || base_max_linear_speed_ < 0.0 ||
+            !std::isfinite(base_max_angular_speed_) || base_max_angular_speed_ < 0.0)
+        {
+            throw std::runtime_error("Invalid base command profile or speed limits");
+        }
+        const auto valid_thresholds = [](double start, double stop) {
+            return std::isfinite(start) && std::isfinite(stop) && stop >= 0.0 && start > stop;
+        };
+        if (!valid_thresholds(base_linear_start_threshold_, base_linear_stop_threshold_) ||
+            !valid_thresholds(base_angular_start_threshold_, base_angular_stop_threshold_))
+        {
+            throw std::runtime_error(
+                "Base command start thresholds must be greater than nonnegative stop thresholds");
+        }
+        return base_kinematics;
+    }
+
+    static std::pair<std::string, std::vector<std::string>> loadGeometryInputs(
+        const std::string& urdf_file, const std::string& task_file)
+    {
+        std::ifstream file(urdf_file);
+        if (!file) throw std::runtime_error("Cannot read planning URDF: " + urdf_file);
+        std::vector<std::string> fixed;
+        loadData::loadStdVector<std::string>(task_file, "model_information.removeJoints", fixed, false);
+        return {std::string(std::istreambuf_iterator<char>(file), {}), std::move(fixed)};
+    }
+
+    void CtrlComponent::configureControlledJoints(size_t controlled_count, const std::string& urdf_file,
+                                                  const std::string& task_file)
+    {
+        // The state/input model is scalar arm joints with an optional planar
+        // base prefix. Fail configuration rather than silently permuting DoFs.
+        const auto& model = interface_->getPinocchioInterface().getModel();
+        const auto& info = interface_->getManipulatorModelInfo();
+        if (model.nq != static_cast<int>(controlled_count + base_state_offset_) ||
+            model.nv != model.nq || info.stateDim != static_cast<size_t>(model.nq) ||
+            info.inputDim != static_cast<size_t>(model.nv))
+            throw std::runtime_error("MPC requires scalar arm joints and matching state/input model dimensions");
+        for (size_t i = 0; i < joint_names_.size(); ++i)
+        {
+            const auto id = model.getJointId(joint_names_[i]);
+            if (id == 0 || id >= model.joints.size())
+                throw std::runtime_error("Arm joint missing from MPC model: " + joint_names_[i]);
+            const auto& joint = model.joints[id];
+            if (joint.nq() != 1 || joint.nv() != 1 || joint.idx_q() != static_cast<int>(i + base_state_offset_) ||
+                joint.idx_v() != joint.idx_q())
+                throw std::runtime_error("Configured joints must follow the MPC model DoF order: " + joint_names_[i]);
+            arm_torque_indices_.push_back(joint.idx_v());
+        }
+        arm_torques_ = vector_t::Zero(joint_names_.size());
+        if (!gripper_.enabled()) return;
+        const auto id = model.getJointId(gripper_.joint);
+        gripper_index_ = joint_names_.size() + base_state_offset_;
+        if (id == 0 || id >= model.joints.size() || model.joints[id].nq() != 1 ||
+            model.joints[id].idx_q() != gripper_index_ || model.joints[id].idx_v() != gripper_index_ ||
+            model.lowerPositionLimit[gripper_index_] != 0 || model.upperPositionLimit[gripper_index_] != 1)
+            throw std::runtime_error("Gripper must be the final independent normalized [0,1] model coordinate");
+        if (interface_->isSelfCollisionEnabled() || interface_->isEnvironmentCollisionEnabled())
+            throw std::runtime_error("Gripper collision avoidance is not yet validated; disable selfCollision/environmentCollision for this mock milestone");
+        if (!mock_debug_enabled_)
+            throw std::runtime_error("Optimized gripper is mock-only until actuator tracking and collision geometry are validated");
+        const auto [urdf, fixed] = loadGeometryInputs(urdf_file, task_file);
+        gripper_mimic_ = readMimicRelations(urdf);
+        // This milestone supports one gripper, not arbitrary mimic actuators.
+        for (const auto& relation : gripper_mimic_)
+            if (relation.source != gripper_.joint ||
+                std::find(fixed.begin(), fixed.end(), relation.joint) != fixed.end())
+                throw std::runtime_error("Gripper mimic must follow its independent closure and not be removed");
+        gripper_geometry_ = makeMimicGeometry(urdf, mobile_base_enabled_, fixed);
+        const auto& geometry = gripper_geometry_->getModel();
+        const auto tcp = geometry.getFrameId(info.eeFrame);
+        if (tcp >= geometry.frames.size()) throw std::runtime_error("Missing TCP geometry frame");
+        // Upstream TCP costs use fixed mimic fingers. Never silently use a
+        // fingertip TCP whose position would depend on the omitted coupling.
+        for (auto j = geometry.frames[tcp].parentJoint; j != 0; j = geometry.parents[j])
+            for (const auto& relation : gripper_mimic_)
+                if (geometry.names[j] == relation.joint)
+                    throw std::runtime_error("Optimized gripper currently requires a TCP independent of mimic fingers");
+    }
+
+    void CtrlComponent::configureObservedCollision(const std::string& urdf_file, const std::string& task_file)
+    {
+        const auto observed_joints = auto_declare("collision_check.observed_joints", std::vector<std::string>{});
+        const auto observed_topic = auto_declare("collision_check.joint_state_topic", std::string("/joint_states"));
+        const auto observed_timeout = auto_declare("collision_check.joint_state_timeout", 0.25);
+        if (observed_joints.empty()) return;
+        if (!interface_->isSelfCollisionEnabled() || observed_topic.empty())
+            throw std::invalid_argument("Observed joints require self-collision geometry and a JointState topic");
+        const auto [urdf, fixed] = loadGeometryInputs(urdf_file, task_file);
+        observed_collision_model_ = std::make_shared<ObservedCollisionModel>(
+            interface_->getPinocchioInterface(), urdf, mobile_base_enabled_, fixed, observed_joints);
+        std::vector<std::pair<std::string, std::string>> pairs;
+        std::vector<std::pair<size_t, size_t>> objects;
+        loadData::loadStdVectorOfPair(task_file, "selfCollision.collisionLinkPairs", pairs, false);
+        loadData::loadStdVectorOfPair(task_file, "selfCollision.collisionObjectPairs", objects, false);
+        if (pairs.empty() || !objects.empty())
+            throw std::invalid_argument("Observed collision geometry requires named collision link pairs");
+        observed_collision_geometry_.emplace(observed_collision_model_->pin, pairs);
+        const auto convex_count = accelerateConvexCollisionMeshes(observed_collision_geometry_->getGeometryModel());
+        RCLCPP_INFO(node_->get_logger(), "Collision geometry: %zu validated convex meshes accelerated", convex_count);
+        if (observed_collision_geometry_->getNumCollisionPairs() < pairs.size())
+            throw std::invalid_argument("Observed collision links have missing geometry or duplicate pairs");
+        if (!mobile_base_enabled_) {
+            preset_scene_ = preset::makeSceneForModel(observed_collision_model_, *observed_collision_geometry_,
+                                                      joint_names_, observed_joints, urdf);
+            if (preset_scene_) {
+                preset_joint_topic_ = observed_topic;
+                RCLCPP_INFO(node_->get_logger(), "Preset reference uses the MPC observed collision model");
+            }
+        }
+        observed_collision_monitor_ = std::make_unique<CollisionProximity>(
+            *observed_collision_geometry_, interface_->getSelfCollisionMinimumDistance() + 1e-6);
+        collision_joint_feedback_ = std::make_shared<CollisionJointFeedback>(observed_joints, observed_timeout);
+        if (motion_runtime_) motion_runtime_->collision_feedback_ready =
+            [feedback = collision_joint_feedback_, clock = node_->get_clock()] {
+                const auto sample = feedback->latest();
+                return feedback->fresh(sample, clock->now().seconds(), steadyMicroseconds());
+            };
+        collision_joint_subscription_ = node_->create_subscription<sensor_msgs::msg::JointState>(
+            observed_topic, rclcpp::SensorDataQoS().keep_last(1),
+            [feedback = collision_joint_feedback_, clock = node_->get_clock()](sensor_msgs::msg::JointState::ConstSharedPtr message) {
+                feedback->receive(*message, clock->now().seconds(), steadyMicroseconds());
+            });
+    }
 
     void CtrlComponent::freezeInitializationParameters()
     {

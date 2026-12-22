@@ -13,7 +13,8 @@
 | `include/mpc_controller/runtime/` | 线程调度、执行周期计算和可选耗时统计 |
 | `src/control/CtrlComponent.cpp` | 模型加载、实测观测、求解结果执行、保护与工作线程协调 |
 | `src/control/TcpReferenceManager.cpp` | TCP 目标输入、坐标转换与 OCS2 参考轨迹生成 |
-| `src/control/ContinuousTcpPath.cpp` | 显式连续路径的几何插值、时间参数化与偏离检查，不依赖 ROS 或硬件 |
+| `src/control/RuntimeConfiguration.cpp` | 初始化与非激活状态下切换配置共用求解器构建流程，只构建选定的求解器 |
+| `../cartesian_reference/src/ContinuousTcpPath.cpp` | 显式连续路径的几何插值、时间参数化与偏离检查，不依赖 ROS 或硬件 |
 | `src/control/WholeBodyReference.cpp` | 可选底盘／关节姿态参考、同时间轴插值和状态代价；不包含任务流程 |
 | `src/control/UrdfMimic.cpp`、`include/.../control/Gripper.h` | URDF 从动关节线性映射、可选独立开度坐标；当前仅 mock 验证 |
 | `src/control/TcpTrajectoryRecorder.cpp` | 实测/预测 TCP 的缓冲与 CSV 写出 |
@@ -179,8 +180,8 @@ Z2 的底盘＋机械臂 mock 也验证了 stop 后底盘零速保持、无 resu
 采样，靠近舱体时加密。检查包括关节限位、自碰撞和舱体净距。默认规划净距
 20 mm，实测起点在 10–20 mm 内只能沿净距不减的路径退出。全程保留执行期监控。
 
-`CtrlComponent` 在配置 Z2 观测模型时传入同一份 Pinocchio 模型、联动映射和
-Coal 碰撞网格。参考库单独维护全臂碰撞对、运动学和碰撞计算数据，避免更改实时
+`CtrlComponent` 把固定臂观测模型的 Pinocchio 模型、联动映射和 Coal 碰撞网格
+传给参考库。参考库识别 Z2 和舱门关节，再加载对应语义配置。参考库单独维护全臂碰撞对、运动学和碰撞计算数据，避免更改实时
 监控的碰撞对及缓存。通过 xacro 加载 `z2_bringup/config/z2.srdf.xacro` 中的
 自碰撞排除关系，舱体和关舱检查独立保留。收到的 `robot_description` 与规划
 模型不匹配时拒绝请求，需重新加载一致的模型。无外部场景感知和通用笛卡尔目标搜索。

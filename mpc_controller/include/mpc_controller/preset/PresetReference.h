@@ -18,6 +18,11 @@ using PresetScenePtr = std::shared_ptr<const PresetModel>;
 
 // Invoked during configuration. Keep the exact observed MPC model alive and
 // share the immutable meshes. The planner owns its pair set and scratch data.
+// Unsupported fixed-arm models have no preset service. Invalid supported
+// models must fail configuration, never silently skip the geometry checks.
+PresetScenePtr makeSceneForModel(std::shared_ptr<const ObservedCollisionModel> observed,
+    const ocs2::PinocchioGeometryInterface& geometry, const std::vector<std::string>& joints,
+    const std::vector<std::string>& observed_names, const std::string& urdf);
 PresetScenePtr makeScene(std::shared_ptr<const ObservedCollisionModel> observed,
     const ocs2::PinocchioGeometryInterface& geometry, const std::vector<std::string>& joints,
     const std::vector<std::string>& observed_names, const std::string& urdf, const std::string& srdf);

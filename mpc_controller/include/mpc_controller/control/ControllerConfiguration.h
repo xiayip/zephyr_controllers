@@ -26,6 +26,12 @@ public:
   enum class Input { Standard, PoseStream };
   enum class Output { Direct, BoundedPosition };
 
+  static Input parseInput(const std::string& mode) {
+    if (mode == "standard") return Input::Standard;
+    if (mode == "pose_stream") return Input::PoseStream;
+    throw std::invalid_argument("reference_input.mode must be standard or pose_stream");
+  }
+
   explicit ControllerConfiguration(const rclcpp_lifecycle::LifecycleNode::SharedPtr& node, bool managed_updates = false) {
     // A stale deployment must fail explicitly, never silently reopen public inputs.
     for (const auto& item : node->get_node_parameters_interface()->get_parameter_overrides())
@@ -38,10 +44,7 @@ public:
       parameters_.emplace(name, rclcpp::Parameter(name, value).get_parameter_value());
       return value;
     };
-    const auto input_name = parameter("reference_input.mode", std::string("standard"));
-    if (input_name == "standard") input = Input::Standard;
-    else if (input_name == "pose_stream") input = Input::PoseStream;
-    else throw std::invalid_argument("reference_input.mode must be standard or pose_stream");
+    input = parseInput(parameter("reference_input.mode", std::string("standard")));
     const auto output_name = parameter("output_policy.mode", std::string("direct"));
     if (output_name == "direct") output = Output::Direct;
     else if (output_name == "bounded_position") output = Output::BoundedPosition;

@@ -247,6 +247,17 @@ struct PresetModel {
   }
 };
 
+PresetScenePtr makeSceneForModel(std::shared_ptr<const ObservedCollisionModel> observed,
+                                  const ocs2::PinocchioGeometryInterface& geometry,
+                                  const std::vector<std::string>& joints,
+                                  const std::vector<std::string>& observed_names, const std::string& urdf) {
+  require(bool(observed), "Missing MPC observation model");
+  if (observed->pin.getUrdfModelPtr()->getName() != "z2" ||
+      std::find(observed_names.begin(), observed_names.end(), hinge) == observed_names.end())
+    return {};
+  return makeScene(std::move(observed), geometry, joints, observed_names, urdf, presetSemantics("z2_bringup"));
+}
+
 PresetScenePtr makeScene(std::shared_ptr<const ObservedCollisionModel> observed,
                          const ocs2::PinocchioGeometryInterface& geometry,
                          const std::vector<std::string>& joints,

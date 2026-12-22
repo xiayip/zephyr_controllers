@@ -31,15 +31,16 @@ std::shared_ptr<CtrlComponent::RuntimeConfiguration> CtrlComponent::prepareRunti
         return it == changes.rend() ? node_->get_parameter(name) : *it;
     };
     auto next = std::make_shared<RuntimeConfiguration>();
-    const auto input = parameter("reference_input.mode").as_string();
-    if (input != "standard" && input != "pose_stream")
-        throw std::invalid_argument("reference_input.mode must be standard or pose_stream");
-    next->input = input == "standard" ? ControllerConfiguration::Input::Standard : ControllerConfiguration::Input::PoseStream;
+    const auto file = parameter("solver_config_file").as_string();
+    next->input = ControllerConfiguration::parseInput(parameter("reference_input.mode").as_string());
     next->collision = parameter("collision_check.enabled").as_bool();
     if (next->collision && !interface_->isSelfCollisionEnabled())
         throw std::invalid_argument("collision_check.enabled requires collision geometry in the loaded model");
     next->offset = parameter("future_time_offset").as_double();
-    if (!std::isfinite(next->offset) || next->offset < 0 || next->offset > 100)
+    // Only profiles and runtime updates have the 100-cycle cap. A task-only
+    // startup historically accepts any finite, nonnegative offset.
+    const bool profile_or_update = !file.empty() || !changes.empty();
+    if (!std::isfinite(next->offset) || next->offset < 0 || (profile_or_update && next->offset > 100))
         throw std::invalid_argument("future_time_offset must be finite and within [0, 100] cycles");
     next->velocity = parameter("output_policy.max_velocity").as_double_array();
     next->acceleration = parameter("output_policy.max_acceleration").as_double_array();
@@ -67,7 +68,6 @@ std::shared_ptr<CtrlComponent::RuntimeConfiguration> CtrlComponent::prepareRunti
     auto ddp_settings = interface_->ddpSettings();
     auto mpc_settings = interface_->mpcSettings();
     std::unique_ptr<TimeTriggeredRollout> new_rollout;
-    const auto file = parameter("solver_config_file").as_string();
     if (!file.empty()) {
         boost::property_tree::ptree tree;
         boost::property_tree::read_info(file, tree);

@@ -289,6 +289,17 @@ namespace zephyr::mpc {
         rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr parameter_callback_handle_;
         rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr post_parameter_callback_handle_;
         std::unordered_map<std::string, rclcpp::ParameterValue> initialization_parameters_;
+        // Match ControllerInterface::auto_declare, including predeclared overrides.
+        template <typename T>
+        T auto_declare(const std::string& name, const T& value) const
+        {
+            return node_->has_parameter(name) ? node_->get_parameter(name).get_value<T>()
+                                              : node_->declare_parameter<T>(name, value);
+        }
+        BaseKinematics configureBaseKinematics();
+        void configureControlledJoints(size_t controlled_count, const std::string& urdf_file,
+                                       const std::string& task_file);
+        void configureObservedCollision(const std::string& urdf_file, const std::string& task_file);
         void freezeInitializationParameters();
         void applyParameterChanges(const std::vector<rclcpp::Parameter>& parameters);
         rcl_interfaces::msg::SetParametersResult on_parameter_change(
