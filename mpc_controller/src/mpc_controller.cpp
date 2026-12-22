@@ -128,6 +128,7 @@ namespace zephyr::mpc
     {
         // The profile server also has callbacks on this executor. Join it before
         // either coordinator's members are destroyed, including an inactive unload.
+        preset_server_.reset();
         if (motion_server_) motion_server_->shutdown();
     }
 
@@ -292,6 +293,9 @@ namespace zephyr::mpc
         if (!profile_server_) profile_server_ = std::make_unique<MotionProfileServer>(
             get_node(), ctrl_comp_->pose_reference_manager_, ctrl_comp_->runtime_profile_,
             motion_runtime_, motion_server_->callbackGroup());
+        if (ctrl_comp_->preset_scene_ && !preset_server_)
+            preset_server_ = std::make_unique<preset::PresetServer>(
+                get_node(), ctrl_comp_->preset_scene_, ctrl_comp_->preset_joint_topic_);
         fk_service_ = get_node()->create_service<moveit_msgs::srv::GetPositionFK>("~/compute_fk",
             [this](moveit_msgs::srv::GetPositionFK::Request::SharedPtr request,
                    moveit_msgs::srv::GetPositionFK::Response::SharedPtr response) {
@@ -479,17 +483,20 @@ namespace zephyr::mpc
     controller_interface::CallbackReturn mpc_controller::on_cleanup(const rclcpp_lifecycle::State&)
     {
         stopExecution();
+        preset_server_.reset();
         fk_service_.reset();
         ik_service_.reset();
         return CallbackReturn::SUCCESS;
     }
     controller_interface::CallbackReturn mpc_controller::on_error(const rclcpp_lifecycle::State&)
     {
+        preset_server_.reset();
         stopExecution();
         return CallbackReturn::SUCCESS;
     }
     controller_interface::CallbackReturn mpc_controller::on_shutdown(const rclcpp_lifecycle::State&)
     {
+        preset_server_.reset();
         stopExecution();
         return CallbackReturn::SUCCESS;
     }

@@ -19,6 +19,7 @@
 #include "mpc_controller/control/CtrlComponent.h"
 
 #include <mpc_controller/control/JointInterfaces.h>
+#include <mpc_controller/preset/PresetServer.h>
 #include "mpc_controller/control/TcpKinematics.h"
 #include "mpc_controller/control/MotionActionServer.h"
 #include "mpc_controller/control/MotionProfileServer.h"
@@ -111,6 +112,7 @@ private:
         std::unique_ptr<MotionProfileServer> profile_server_;
         std::shared_ptr<CtrlComponent> ctrl_comp_;
         std::unique_ptr<MpcExecution> execution_;
+        std::unique_ptr<preset::PresetServer> preset_server_;
 
         rclcpp::Service<moveit_msgs::srv::GetPositionFK>::SharedPtr fk_service_;
         rclcpp::Service<moveit_msgs::srv::GetPositionIK>::SharedPtr ik_service_;

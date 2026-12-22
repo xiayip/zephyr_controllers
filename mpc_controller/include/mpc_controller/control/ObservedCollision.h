@@ -5,7 +5,7 @@
 #include <ocs2_mobile_manipulator/MobileManipulatorPreComputation.h>
 #include <ocs2_core/constraint/StateConstraint.h>
 #include <ocs2_self_collision/SelfCollision.h>
-#include <pinocchio/multibody/geometry.hpp>
+#include <mpc_controller/control/CollisionMeshes.h>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <atomic>
 #include <memory>
@@ -37,10 +37,6 @@ private:
     std::mutex mutex_;
     std::shared_ptr<const Sample> latest_, solver_;
 };
-
-// Convert only closed, consistently wound convex meshes to equivalent Coal
-// convex shapes at configuration time; concave/open meshes remain unchanged.
-size_t accelerateConvexCollisionMeshes(pinocchio::GeometryModel& geometry);
 
 // Query the real mesh BVHs for a conservative distance bound. Far pairs do not
 // need nearest-point searches through every triangle. Close pairs still use

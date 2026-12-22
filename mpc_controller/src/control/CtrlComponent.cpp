@@ -7,6 +7,7 @@
 #include "mpc_controller/control/CtrlComponent.h"
 #include "mpc_controller/control/ArmVelocityStep.h"
 #include "ClearanceCost.h"
+#include <mpc_controller/preset/PresetReference.h>
 #include <fstream>
 #include <sstream>
 
@@ -331,7 +332,7 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             std::ifstream file(urdf_file); std::stringstream xml; xml << file.rdbuf();
             std::vector<std::string> fixed;
             loadData::loadStdVector<std::string>(task_file, "model_information.removeJoints", fixed, false);
-            observed_collision_model_ = std::make_unique<ObservedCollisionModel>(
+            observed_collision_model_ = std::make_shared<ObservedCollisionModel>(
                 interface_->getPinocchioInterface(), xml.str(), mobile_base_enabled_, fixed, observed_joints);
             std::vector<std::pair<std::string, std::string>> pairs;
             std::vector<std::pair<size_t, size_t>> objects;
@@ -344,6 +345,15 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
             RCLCPP_INFO(node_->get_logger(), "Collision geometry: %zu validated convex meshes accelerated", convex_count);
             if (observed_collision_geometry_->getNumCollisionPairs() < pairs.size())
                 throw std::invalid_argument("Observed collision links have missing geometry or duplicate pairs");
+            // The Z2 fixed-arm profiles share this observed model across
+            // ready/teleop changes. Do not build a second URDF or BVH.
+            if (!mobile_base_enabled_ && observed_collision_model_->pin.getUrdfModelPtr()->getName() == "z2" &&
+                std::find(observed_joints.begin(), observed_joints.end(), "cargo_hatch_joint") != observed_joints.end()) {
+                preset_scene_ = preset::makeScene(observed_collision_model_, *observed_collision_geometry_,
+                    joint_names_, observed_joints, xml.str(), preset::presetSemantics("z2_bringup"));
+                preset_joint_topic_ = observed_topic;
+                RCLCPP_INFO(node_->get_logger(), "Z2 preset reference uses the MPC observed collision model");
+            }
             observed_collision_monitor_ = std::make_unique<CollisionProximity>(
                 *observed_collision_geometry_, interface_->getSelfCollisionMinimumDistance() + 1e-6);
             collision_joint_feedback_ = std::make_shared<CollisionJointFeedback>(observed_joints, observed_timeout);

@@ -52,6 +52,7 @@
 #include <ocs2_mpc/SystemObservation.h>
 
 namespace zephyr::mpc {
+    namespace preset { struct PresetModel; }
 
     using namespace ocs2;
     using namespace ocs2::mobile_manipulator;
@@ -142,6 +143,8 @@ namespace zephyr::mpc {
         std::optional<PinocchioInterface> gripper_geometry_;
         std::vector<MimicRelation> gripper_mimic_;
 
+        std::shared_ptr<const preset::PresetModel> preset_scene_;
+        std::string preset_joint_topic_;
         // MPC components
         std::unique_ptr<MPC_BASE> mpc_;
         std::unique_ptr<MPC_MRT_Interface> mpc_mrt_interface_;
@@ -163,7 +166,7 @@ namespace zephyr::mpc {
         std::shared_ptr<RuntimeConfiguration> prepared_configuration_, pending_configuration_;
         std::unique_ptr<ocs2::OptimalControlProblem> problem_template_;
         bool collision_check_enabled_{false};
-        std::unique_ptr<ObservedCollisionModel> observed_collision_model_;
+        std::shared_ptr<ObservedCollisionModel> observed_collision_model_;
         std::unique_ptr<CollisionProximity> observed_collision_monitor_;
         std::optional<ocs2::PinocchioGeometryInterface> observed_collision_geometry_;
         std::shared_ptr<CollisionJointFeedback> collision_joint_feedback_;

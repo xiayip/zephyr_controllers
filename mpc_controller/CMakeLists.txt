@@ -16,7 +16,10 @@ find_package(controller_manager_msgs REQUIRED)
 # Resolve OCS2's Boost component targets before Pinocchio's legacy FindBoost path.
 find_package(ocs2_core REQUIRED)
 find_package(pinocchio REQUIRED)
-find_package(Boost CONFIG REQUIRED)
+find_package(Boost CONFIG REQUIRED COMPONENTS filesystem)
+find_package(ruckig REQUIRED)
+find_package(tinyxml2_vendor REQUIRED)
+find_package(TinyXML2 REQUIRED)
 set(controller_dependencies
   pluginlib controller_interface hardware_interface ament_index_cpp
   rclcpp rclcpp_lifecycle rclcpp_action rcl_interfaces zephyr_msgs cartesian_reference joint_reference_limiter
@@ -29,16 +32,40 @@ foreach(dependency IN LISTS controller_dependencies)
   find_package(${dependency} REQUIRED)
 endforeach()
 
+# A small static target lets offline users share MPC's exact URDF and
+# coupled-joint mapping without loading the controller plugin into their process.
+add_library(mpc_urdf_geometry STATIC src/control/UrdfMimic.cpp src/control/CollisionMeshes.cpp)
+set_target_properties(mpc_urdf_geometry PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_features(mpc_urdf_geometry PUBLIC cxx_std_17)
+target_include_directories(mpc_urdf_geometry PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_compile_options(mpc_urdf_geometry PUBLIC ${OCS2_PINOCCHIO_FLAGS})
+target_compile_definitions(mpc_urdf_geometry PUBLIC ${OCS2_CXX_DEFINITIONS})
+ament_target_dependencies(mpc_urdf_geometry PUBLIC ocs2_pinocchio_interface urdf)
+target_link_libraries(mpc_urdf_geometry PUBLIC Eigen3::Eigen pinocchio::pinocchio)
+
+# Non-real-time preset generation, with no action client or hardware access.
+add_library(mpc_preset_reference STATIC
+  src/preset/preset_geometry.cpp src/preset/preset_semantics.cpp src/preset/PresetReference.cpp)
+set_target_properties(mpc_preset_reference PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_features(mpc_preset_reference PUBLIC cxx_std_17)
+target_include_directories(mpc_preset_reference PUBLIC include)
+ament_target_dependencies(mpc_preset_reference PUBLIC ament_index_cpp zephyr_msgs
+  ocs2_mobile_manipulator ocs2_self_collision)
+target_link_libraries(mpc_preset_reference PUBLIC mpc_urdf_geometry
+  PRIVATE tinyxml2::tinyxml2 Boost::filesystem ruckig::ruckig)
+
 set(controller_target ${PROJECT_NAME}_core)
 add_library(${controller_target} SHARED
   src/mpc_controller.cpp
+  src/preset/PresetServer.cpp
   src/control/CtrlComponent.cpp
   src/control/RuntimeConfiguration.cpp
   src/control/BaseKinematics.cpp
   src/control/TcpKinematics.cpp
   src/control/TcpReferenceManager.cpp
   src/control/WholeBodyReference.cpp
-  src/control/UrdfMimic.cpp
   src/control/ObservedCollision.cpp
   src/control/MotionActionServer.cpp
   src/control/RuntimeMotionProfile.cpp
@@ -53,7 +80,7 @@ target_include_directories(${controller_target} PUBLIC
 target_compile_options(${controller_target} PUBLIC ${OCS2_PINOCCHIO_FLAGS})
 target_compile_definitions(${controller_target} PUBLIC ${OCS2_CXX_DEFINITIONS})
 ament_target_dependencies(${controller_target} PUBLIC ${controller_dependencies})
-target_link_libraries(${controller_target} PUBLIC Eigen3::Eigen pinocchio::pinocchio
+target_link_libraries(${controller_target} PRIVATE mpc_preset_reference mpc_urdf_geometry PUBLIC Eigen3::Eigen pinocchio::pinocchio
   Boost::headers Threads::Threads)
 pluginlib_export_plugin_description_file(controller_interface mpc_controller.xml)
 
@@ -82,7 +109,7 @@ install(TARGETS mpc_rviz_panel
 endif()
 
 install(DIRECTORY include/${PROJECT_NAME}/ DESTINATION include/${PROJECT_NAME})
-install(TARGETS ${controller_target}
+install(TARGETS ${controller_target} mpc_urdf_geometry
   EXPORT export_${PROJECT_NAME}
   ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
 install(FILES README.md UPSTREAM.md LICENSE DESTINATION share/${PROJECT_NAME})
@@ -93,6 +120,13 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(Eigen3 REQUIRED)
   find_package(Threads REQUIRED)
+  ament_add_gtest(test_preset_timing test/test_preset_timing.cpp)
+  target_include_directories(test_preset_timing PRIVATE src/preset)
+  target_link_libraries(test_preset_timing mpc_preset_reference ruckig::ruckig)
+  ament_add_gtest(test_preset_geometry test/test_preset_geometry.cpp)
+  target_include_directories(test_preset_geometry PRIVATE src/preset)
+  target_link_libraries(test_preset_geometry ${controller_target} mpc_preset_reference
+    ruckig::ruckig tinyxml2::tinyxml2 Boost::filesystem)
   ament_add_gtest(test_controller_configuration test/test_controller_configuration.cpp)
   target_include_directories(test_controller_configuration PRIVATE include)
   target_compile_features(test_controller_configuration PRIVATE cxx_std_17)
