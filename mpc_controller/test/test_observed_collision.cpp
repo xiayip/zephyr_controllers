@@ -254,5 +254,39 @@ TEST_F(ObservedGeometry, MeshBoundsFallBackToActualGeometryForHolesAndContacts) 
     CollisionProximity contact(geometry, .08);
     EXPECT_LE(geometry.computeDistances(pre.collisionKinematics())[0].min_distance, 0.);
     EXPECT_LE(contact.lowerBounds(pre.collisionKinematics())[0], .08);
+    EXPECT_TRUE(contact.violation(pre.collisionKinematics(), .01));
+}
+
+TEST_F(ObservedGeometry, MonitorChecksCurrentPairAndKeepsHardDistanceAndContacts) {
+    CollisionProximity monitor(geometry, .010001);
+    const auto check = [&](double y) {
+        x[0] = y;
+        update(0.);
+        return monitor.violation(pre.collisionKinematics(), .01);
+    };
+    EXPECT_FALSE(check(.20));
+    EXPECT_FALSE(check(.072));  // 12 mm
+    auto hit = check(.068);
+    ASSERT_TRUE(hit);
+    EXPECT_NEAR(hit->distance, .008, 1e-6);
+    EXPECT_FALSE(hit->contact);
+    EXPECT_FALSE(hit->first.empty());
+    EXPECT_FALSE(hit->second.empty());
+    hit = check(.05);
+    ASSERT_TRUE(hit);
+    EXPECT_TRUE(hit->contact);
+    EXPECT_FALSE(check(.072));  // discard old contact result
+    EXPECT_THROW(monitor.violation(pre.collisionKinematics(), NAN), std::invalid_argument);
+    EXPECT_THROW(monitor.violation(pre.collisionKinematics(), .02), std::invalid_argument);
+}
+
+TEST_F(ObservedGeometry, MonitorMatchesExactDistanceDuringHingeSweep) {
+    CollisionProximity monitor(geometry, .010001);
+    for (int i = 0; i <= 300; ++i) {
+        update(.001 * i);
+        const auto& pin = pre.collisionKinematics();
+        const double d = geometry.computeDistances(pin)[0].min_distance;
+        EXPECT_EQ(monitor.violation(pin, .01).has_value(), d <= .01) << "hinge step " << i;
+    }
 }
 }  // namespace

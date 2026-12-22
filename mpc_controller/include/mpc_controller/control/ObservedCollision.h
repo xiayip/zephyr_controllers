@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <limits>
+#include <optional>
 
 namespace zephyr::mpc {
 
@@ -46,6 +47,13 @@ size_t accelerateConvexCollisionMeshes(pinocchio::GeometryModel& geometry);
 // OCS2's exact distance and gradient in the collision cost.
 class CollisionProximity {
 public:
+    struct Violation {
+        std::string first, second;
+        double lower_bound, distance;
+        bool contact;
+    };
+    // Only a positive separation certificate can skip the narrow phase.
+    std::optional<Violation> violation(const ocs2::PinocchioInterface& pin, double minimum) const;
     CollisionProximity(ocs2::PinocchioGeometryInterface geometry, double threshold);
     CollisionProximity(const CollisionProximity& other);
     std::vector<double> lowerBounds(const ocs2::PinocchioInterface& pin, bool refine = true) const;

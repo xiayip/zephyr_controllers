@@ -1400,17 +1400,21 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
         {
             // Check measured geometry AND commanded geometry. Failure is not
             // clearance, and re-rendering an old snapshot cannot renew its age.
-            const auto check = [&](const vector_t& q, bool& collision) {
+            const auto check = [&](const vector_t& q, bool& collision, const char* source) {
               try {
                 const auto geometry_q = observed_collision_model_ ?
                     observed_collision_model_->configuration(q, snap.observed_joints->positions) : q;
                 if (observed_collision_monitor_) {
                     auto& pin = observed_collision_model_->pin; // owned by this monitoring worker
                     pinocchio::forwardKinematics(pin.getModel(), pin.getData(), geometry_q);
-                    const auto bounds = observed_collision_monitor_->lowerBounds(pin);
-                    if (bounds.empty()) return false;
-                    for (double bound : bounds)
-                        collision = collision || bound <= interface_->getSelfCollisionMinimumDistance();
+                    const double limit = interface_->getSelfCollisionMinimumDistance();
+                    if (auto hit = observed_collision_monitor_->violation(pin, limit)) {
+                        collision = true;
+                        RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                            "Collision blocked %s: %s / %s bound=%.3f mm distance=%.3f mm "
+                            "minimum=%.3f mm contact=%d", source, hit->first.c_str(), hit->second.c_str(),
+                            1000. * hit->lower_bound, 1000. * hit->distance, 1000. * limit, hit->contact);
+                    }
                     return true;
                 }
                 if (!visualizer_->publishSelfCollisionVisualization(geometry_q)) return false;
@@ -1418,13 +1422,15 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
                 if (!std::isfinite(distance)) return false;
                 collision = collision || distance <= interface_->getSelfCollisionMinimumDistance();
                 return true;
-              } catch (const std::exception&) {
+              } catch (const std::exception& e) {
+                RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                    "Invalid %s collision check: %s", source, e.what());
                 return false;
               }
             };
             bool collision = false;
-            bool valid = check(obs.state, collision);
-            if (valid && snap.collision_state.size() > 0) valid = check(snap.collision_state, collision);
+            bool valid = check(obs.state, collision, "measured");
+            if (valid && snap.collision_state.size() > 0) valid = check(snap.collision_state, collision, "commanded");
             // Missing external feedback is handled separately by collisionStatus.
             // Do not turn a reconnect into a geometry-evaluation failure, or
             // refresh an old result with a stale observation.

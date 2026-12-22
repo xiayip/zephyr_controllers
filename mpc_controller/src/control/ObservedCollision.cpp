@@ -200,17 +200,45 @@ std::vector<double> CollisionProximity::lowerBounds(const PinocchioInterface& pi
     for (size_t i = 0; i < geometry.collisionPairs.size(); ++i) {
         if (bounded_pairs_[i]) {
             const auto& result = pinocchio::computeDistance(bounds_geometry_, *bounds_data_, i);
-            if (std::isfinite(result.min_distance) && (!refine || result.min_distance > threshold_)) {
+            if (std::isfinite(result.min_distance) && result.min_distance != std::numeric_limits<double>::max() &&
+                (!refine || result.min_distance > threshold_)) {
                 bounds.push_back(result.min_distance);
                 continue;
             }
         }
         const bool contact = pinocchio::computeCollision(geometry, data_, i);
         const double bound = data_.collisionResults[i].distance_lower_bound;
-        if (!std::isfinite(bound)) throw std::runtime_error("Invalid collision distance bound");
+        if (!std::isfinite(bound) || bound == std::numeric_limits<double>::max())
+            throw std::runtime_error("Invalid collision distance bound");
         bounds.push_back(contact ? std::min(0., bound) : bound);
     }
     return bounds;
+}
+
+std::optional<CollisionProximity::Violation> CollisionProximity::violation(
+    const PinocchioInterface& pin, double minimum) const {
+    if (!std::isfinite(minimum) || minimum < 0. || minimum > threshold_)
+        throw std::invalid_argument("Invalid collision monitor distance");
+    const auto& model = geometry_.getGeometryModel();
+    // lowerBounds updates data_ using this same measured/commanded snapshot.
+    // A box can only short-circuit above threshold_, so collisionResults is
+    // current for every candidate below. Never infer contact from a low bound.
+    const auto bounds = lowerBounds(pin);
+    if (bounds.empty()) throw std::runtime_error("No monitored collision pairs");
+    for (size_t i = 0; i < bounds.size(); ++i) {
+        if (bounds[i] > threshold_) continue;
+        const bool contact = data_.collisionResults[i].isCollision();
+        const double distance = contact ? 0. : pinocchio::computeDistance(model, data_, i).min_distance;
+        if (!std::isfinite(distance) || distance == std::numeric_limits<double>::max())
+            throw std::runtime_error("Invalid exact collision distance");
+        if (distance > minimum) continue;
+        const auto& pair = model.collisionPairs[i];
+        const auto name = [&](size_t index) {
+            return pin.getModel().frames.at(model.geometryObjects.at(index).parentFrame).name;
+        };
+        return Violation{name(pair.first), name(pair.second), bounds[i], distance, contact};
+    }
+    return std::nullopt;
 }
 
 namespace {
