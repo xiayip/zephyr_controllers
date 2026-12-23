@@ -295,7 +295,8 @@ namespace zephyr::mpc
             motion_runtime_, motion_server_->callbackGroup());
         if (ctrl_comp_->preset_scene_ && !preset_server_)
             preset_server_ = std::make_unique<preset::PresetServer>(
-                get_node(), ctrl_comp_->preset_scene_, ctrl_comp_->preset_joint_topic_);
+                get_node(), ctrl_comp_->preset_scene_, ctrl_comp_->preset_joint_topic_,
+                [this] { return motion_server_->timedMotion(); });
         fk_service_ = get_node()->create_service<moveit_msgs::srv::GetPositionFK>("~/compute_fk",
             [this](moveit_msgs::srv::GetPositionFK::Request::SharedPtr request,
                    moveit_msgs::srv::GetPositionFK::Response::SharedPtr response) {

@@ -3,8 +3,11 @@
 #include "preset_geometry.hpp"
 #include "preset_path.hpp"
 #include "preset_start.hpp"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <thread>
+#include <utility>
 
 namespace zephyr::mpc::preset {
 namespace {
@@ -113,29 +116,147 @@ Generate::Response generate(const PresetScenePtr& scene, const Generate::Request
   }
 }
 
-Hatch::Response checkHatch(const PresetScenePtr& scene, const Hatch::Request& req, const Read& read) {
-  if (!scene) throw std::runtime_error("No preset model");
-  PresetState state(scene);
-  Hatch::Response out;
-  auto& anchor = out.anchor;
-  if (req.anchor.empty()) {
-    const auto m = settled(state, read, true, Clock::now() + 4s);
-    state.checkHatchSweep(m.arm);
-    const auto after = read();
-    if (after.stamp_ns < m.stamp_ns || std::abs(after.hatch - m.hatch) > .005)
-      throw std::runtime_error("Hatch moved while checking sweep");
-    anchor = m.arm;
-    anchor.push_back(m.picker);
-  } else {
-    if (req.anchor.size() != 7) throw std::invalid_argument("Invalid hatch anchor");
-    anchor = req.anchor;
+// One backwards pass per committed reference. A blocked segment only
+// excludes itself and its prefix. It never permits the door to start early.
+struct HatchGuard::Approach {
+  TimedMotion path;
+  Measurement last;
+  double picker;
+  double from = std::numeric_limits<double>::infinity();
+
+  Approach(PresetState& state, TimedMotion active, const Measurement& m)
+      : path(std::move(active)), last(m), picker(m.picker) {
+    const auto& g = *path.goal;
+    const auto& times = g.time_from_start;
+    const auto& samples = g.whole_body_references;
+    if (g.mode != TimedMotion::Goal::TIMED_PATH || !std::isfinite(g.posture_weight) ||
+        g.posture_weight <= 0. || !std::is_sorted(times.begin(), times.end()) ||
+        times.size() < 2 || times.size() != samples.size() || times.front() != 0. ||
+        g.base_position_weight != 0. || g.base_yaw_weight != 0.)
+      throw std::runtime_error("Expected a timed fixed-arm reference");
+    auto point = [&](size_t i) {
+      const auto& q = samples[i].posture;
+      if (q.name != joints || !state.armInBounds(q.position, .01) ||
+          !std::isfinite(times[i]) || times[i] < 0. || times[i] > 3600.)
+        throw std::runtime_error("Invalid hatch overlap reference");
+      return Measurement{std::llround(times[i] * 1e9), q.position, m.hatch, picker};
+    };
+    auto end = point(times.size() - 1);
+    // Leave at least half the feedback budget for transport and verification.
+    const auto deadline = Clock::now() + std::chrono::nanoseconds(kPresetFeedbackNs / 2);
+    for (size_t i = times.size() - 1; i > 0 && Clock::now() < deadline; --i) {
+      auto start = point(i - 1);
+      try {
+        state.checkHatchSweep(end, &start, HatchCheck::Reference);
+      } catch (const HatchClearanceError&) {
+        break;
+      }
+      from = times[i - 1];
+      end = std::move(start);
+    }
   }
-  const auto current = read();
-  Measurement initial{current.stamp_ns, {anchor.begin(), anchor.begin() + 6}, current.hatch, anchor.back()};
-  if (!state.armInBounds(current.arm, .01) || !state.armInBounds(initial.arm, .01) ||
-      !sample(state, initial).near(sample(state, current)) || std::abs(initial.picker - current.picker) > .01)
-    throw std::runtime_error("Arm or picker moved during hatch close");
-  out.checked_at = stamp(current.stamp_ns);
+
+  bool tracking(const Measurement& m, double elapsed) const {
+    if (!(elapsed >= from) || std::abs(m.picker - picker) > .01) return false;
+    const auto& times = path.goal->time_from_start;
+    const auto& samples = path.goal->whole_body_references;
+    // The arm can trail a soft timed target. Match only already-issued
+    // samples in the verified suffix, within one fresh feedback window.
+    const double oldest = std::max(from, std::min(times.back(), elapsed) - kPresetFeedbackNs * 1e-9);
+    auto it = std::upper_bound(times.begin(), times.end(), elapsed);
+    while (it != times.begin()) {
+      --it;
+      if (*it < oldest) break;
+      const auto& q = samples[it - times.begin()].posture.position;
+      if (std::equal(q.begin(), q.end(), m.arm.begin(),
+                     [](double a, double b) { return std::abs(a - b) <= .02; }))
+        return true;
+    }
+    return false;
+  }
+};
+
+HatchGuard::HatchGuard(PresetScenePtr scene) {
+  if (!scene) throw std::runtime_error("No preset model");
+  state_ = std::make_unique<PresetState>(std::move(scene));
+}
+HatchGuard::~HatchGuard() = default;
+
+Overlap::Response HatchGuard::begin(const std::string& id, const Read& read,
+                                     const std::function<TimedMotion()>& motion) {
+  Overlap::Response out;
+  auto m = read();
+  state_->observe(m.hatch, m.picker);
+  if (m.stamp_ns < 0 || !state_->armInBounds(m.arm, .01))
+    throw std::runtime_error("Invalid measured hatch overlap state");
+  out.checked_at = stamp(m.stamp_ns);
+  out.success = true;  // A successful probe is not permission to move unless ready.
+  const auto active = motion();
+  if (id.empty() || active.id != id || !active.goal || !std::isfinite(active.elapsed)) {
+    approach_.reset();
+    return out;
+  }
+  if (!approach_ || approach_->path.goal != active.goal || approach_->path.id != id) {
+    approach_ = std::make_unique<Approach>(*state_, active, m);
+    return out;  // Require new measured feedback after computing the suffix.
+  }
+  auto& plan = *approach_;
+  if (m.stamp_ns < plan.last.stamp_ns || active.elapsed < plan.path.elapsed)
+    throw std::runtime_error("Hatch overlap clock regression");
+  plan.path.elapsed = active.elapsed;
+  if (m.stamp_ns == plan.last.stamp_ns) return out;
+  auto prior = std::exchange(plan.last, m);
+  if (m.stamp_ns - prior.stamp_ns >= kPresetFeedbackNs || !plan.tracking(m, active.elapsed) ||
+      std::abs(m.hatch - prior.hatch) > .005)
+    return out;
+  try {
+    state_->checkHatchSweep(m, &prior, HatchCheck::OverlapStart);
+  } catch (const HatchClearanceError&) {
+    return out;  // Wait with the hatch stopped. A running watch never retries this error.
+  }
+  const auto verified = motion();
+  if (verified.goal != active.goal || verified.id != id || !std::isfinite(verified.elapsed) ||
+      verified.elapsed < active.elapsed)
+    return out;
+  previous_ = m;
+  anchor_ = m.arm;
+  anchor_.push_back(m.picker);
+  out.anchor = anchor_;
+  out.ready = true;
+  out.message = "clear suffix from " + std::to_string(plan.from) +
+                " s, reference at " + std::to_string(active.elapsed) + " s";
+  approach_.reset();
+  return out;
+}
+
+Hatch::Response HatchGuard::check(const Hatch::Request& req, const Read& read) {
+  Hatch::Response out;
+  // A failed check ends this watch. Only a new preflight may rearm it.
+  approach_.reset();
+  out.anchor = std::exchange(anchor_, {});
+  const bool initial = req.anchor.empty();
+  if (initial) {
+    previous_ = settled(*state_, read, true, Clock::now() + 4s);
+    state_->checkHatchSweep(previous_);
+    out.anchor = previous_.arm;
+    out.anchor.push_back(previous_.picker);
+  } else if (req.anchor != out.anchor) {
+    throw std::runtime_error("Hatch anchor does not match an active preflight");
+  }
+
+  auto current = read();
+  if (initial && std::abs(current.hatch - previous_.hatch) > .005)
+    throw std::runtime_error("Hatch moved while checking sweep");
+  if (current.stamp_ns == previous_.stamp_ns) {
+    // Repeated polls of the same frame do not establish a new zero velocity.
+    if (current.arm != previous_.arm || current.picker != previous_.picker || current.hatch != previous_.hatch)
+      throw std::runtime_error("Hatch feedback changed without a new timestamp");
+  } else {
+    state_->checkHatchSweep(current, &previous_);
+    previous_ = std::move(current);
+  }
+  out.checked_at = stamp(previous_.stamp_ns);
+  anchor_ = out.anchor;
   out.success = true;
   return out;
 }

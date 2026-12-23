@@ -6,6 +6,7 @@
 #include <std_srvs/srv/set_bool.hpp>
 #include <zephyr_msgs/action/execute_cartesian_motion.hpp>
 #include <mpc_controller/control/MotionRuntime.h>
+#include <mpc_controller/control/TimedMotion.h>
 #include <mpc_controller/control/TcpReferenceManager.h>
 #include <thread>
 
@@ -22,6 +23,7 @@ public:
   ~MotionActionServer();
   // The profile coordinator shares ownership admission with motion/stream I/O.
   rclcpp::CallbackGroup::SharedPtr callbackGroup() const { return io_group_; }
+  TimedMotion timedMotion() const;
   void shutdown();
 private:
   rclcpp_action::GoalResponse goal(const rclcpp_action::GoalUUID&,
@@ -63,6 +65,13 @@ private:
   SpeedLimits settle_limits_{0.005, 0.03, 0.03, 0.01, 0.03};
   SpeedLimits arrival_limits_{};
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr settling_parameters_callback_;
+  struct Commit {
+    std::shared_ptr<const Action::Goal> goal;
+    std::string id;
+    double start;
+    uint64_t epoch;
+  };
+  std::shared_ptr<const Commit> timed_;
   std::shared_ptr<Handle> handle_;
   geometry_msgs::msg::PoseStamped target_;
   bool reserved_{false}, stopping_{false};

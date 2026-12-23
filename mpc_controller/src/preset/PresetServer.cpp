@@ -38,6 +38,7 @@ rclcpp::ExecutorOptions options(const std::shared_ptr<Node>& node) {
 struct PresetServer::Impl {
   std::shared_ptr<Node> node;
   PresetScenePtr scene;
+  HatchGuard guard;
   rclcpp::CallbackGroup::SharedPtr services, feedback;
   rclcpp::executors::SingleThreadedExecutor worker, inputs;
   rclcpp::Subscription<State>::SharedPtr joints;
@@ -45,14 +46,17 @@ struct PresetServer::Impl {
   rclcpp::Subscription<Description>::SharedPtr description;
   rclcpp::Service<Generate>::SharedPtr plan;
   rclcpp::Service<Hatch>::SharedPtr sweep;
+  rclcpp::Service<Overlap>::SharedPtr overlap;
   State::ConstSharedPtr state;
   Status::ConstSharedPtr motion;
   bool matched = false, invalidated = false;
   std::atomic<bool> stop{false};
   std::thread thread;
 
-  Impl(std::shared_ptr<Node> n, PresetScenePtr model, const std::string& topic)
-      : node(std::move(n)), scene(std::move(model)), worker(options(node)), inputs(options(node)) {
+  Impl(std::shared_ptr<Node> n, PresetScenePtr model, const std::string& topic,
+       std::function<TimedMotion()> snapshot)
+      : node(std::move(n)), scene(std::move(model)), guard(scene),
+        worker(options(node)), inputs(options(node)) {
     if (!scene || topic.empty())
       throw std::invalid_argument("Preset server requires observed geometry and joint topic");
     services = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
@@ -91,9 +95,19 @@ struct PresetServer::Impl {
     sweep = node->create_service<Hatch>(
         "~/check_preset_hatch",
         [this](Hatch::Request::SharedPtr req, Hatch::Response::SharedPtr res) {
-          respond(*res, false, [&](const Read& read) { return checkHatch(scene, *req, read); });
+          respond(*res, false, [&](const Read& read) { return guard.check(*req, read); });
         },
         rclcpp::ServicesQoS(), services);
+
+    if (snapshot) {
+      overlap = node->create_service<Overlap>(
+          "~/begin_hatch_overlap",
+          [this, snapshot = std::move(snapshot)](Overlap::Request::SharedPtr req,
+                                                 Overlap::Response::SharedPtr res) {
+            respond(*res, false, [&](const Read& read) { return guard.begin(req->goal_id, read, snapshot); });
+          },
+          rclcpp::ServicesQoS(), services);
+    }
 
     // A single non-RT worker owns the input snapshots and all service callbacks.
     // It cannot stall the controller loop, MPC solver or stream watchdog executor.
@@ -120,7 +134,7 @@ struct PresetServer::Impl {
   }
   bool fresh(const builtin_interfaces::msg::Time& t) const {
     auto age = node->now().nanoseconds() - rclcpp::Time(t).nanoseconds();
-    return age >= 0 && age < 250000000;
+    return age >= 0 && age < kPresetFeedbackNs;
   }
   Measurement read(bool need_idle) {
     inputs.spin_some();
@@ -156,7 +170,8 @@ struct PresetServer::Impl {
   }
 };
 
-PresetServer::PresetServer(std::shared_ptr<Node> node, PresetScenePtr scene, const std::string& topic)
-    : impl_(std::make_unique<Impl>(std::move(node), std::move(scene), topic)) {}
+PresetServer::PresetServer(std::shared_ptr<Node> node, PresetScenePtr scene, const std::string& topic,
+                           std::function<TimedMotion()> snapshot)
+    : impl_(std::make_unique<Impl>(std::move(node), std::move(scene), topic, std::move(snapshot))) {}
 PresetServer::~PresetServer() = default;
 }  // namespace zephyr::mpc::preset

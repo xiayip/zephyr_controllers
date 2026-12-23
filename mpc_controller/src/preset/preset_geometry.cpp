@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "preset_geometry.hpp"
 #include <mpc_controller/control/ObservedCollision.h>
+#include <coal/distance.h>
 #include <coal/shape/convex.h>
 #include <ocs2_self_collision/PinocchioGeometryInterface.h>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/geometry.hpp>
+#include <pinocchio/collision/coal-pinocchio-conversions.hpp>
 #include <pinocchio/collision/collision.hpp>
 #include <pinocchio/collision/distance.hpp>
 #include <coal/BVH/BVH_model.h>
@@ -12,6 +14,7 @@
 #include <tinyxml2.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <limits>
 #include <set>
@@ -27,6 +30,9 @@ constexpr auto finger = "omni_picker_finger_joint";
 constexpr auto hinge = "cargo_hatch_joint";
 constexpr auto tcp_name = "omni_picker_tcp";
 constexpr double full_travel = 2.356194490192345;
+constexpr int sweep_steps = 135;
+constexpr double sweep_step = full_travel / sweep_steps;
+constexpr double hatch_clearance = .010;  // metres, before sampling and motion allowances
 
 void require(bool condition, const std::string& why) {
   if (!condition) throw std::runtime_error(why);
@@ -104,12 +110,30 @@ std::set<Pair> exclusions(const std::string& srdf, const std::string& robot) {
   return disabled;
 }
 
+struct PanelPose {
+  size_t id;
+  double angle, arc_margin;
+  pinocchio::SE3 pose;
+  Box box;
+};
+
 struct Body {
   std::string name;
   bool arm, cargo;
   Eigen::Vector3d center, half;
   // Retain original mesh vertices for the independent swept-volume guard.
   std::shared_ptr<const std::vector<coal::Vec3s>> vertices;
+
+  // Upper bounds in metres per radian for each independent joint. Used
+  // only to cover interpolation between timed arm reference samples.
+  std::array<double, 8> radii{};
+
+  // A rigid rotation moves any point by at most 2*r*sin(angle/2).
+  double displacementBound(const pinocchio::SE3& a, const pinocchio::SE3& b) const {
+    const double shift = (a.act(center) - b.act(center)).norm();
+    const double rotation = (a.rotation() - b.rotation()).norm() / std::sqrt(2.);
+    return shift + half.norm() * rotation;
+  }
 };
 std::shared_ptr<const std::vector<coal::Vec3s>> verticesOf(const pinocchio::GeometryObject& o) {
   if (auto* mesh = dynamic_cast<const coal::BVHModelBase*>(o.geometry.get())) {
@@ -135,9 +159,10 @@ struct PresetModel {
   pinocchio::GeometryModel geometry;
   Eigen::MatrixXd expansion;
   std::array<int, 8> expanded{};
-  pinocchio::FrameIndex base_id, tcp_id, hatch_id;
+  pinocchio::FrameIndex base_id, tcp_id;
   std::vector<Body> bodies;
   std::vector<bool> cargo_pair;
+  std::vector<PanelPose> sweep;
   bool cover = false;
   std::string description;
 
@@ -177,7 +202,7 @@ struct PresetModel {
     };
     base_id = bodyFrame("base_footprint");
     tcp_id = bodyFrame(tcp_name);
-    hatch_id = bodyFrame(hatch);
+    bodyFrame(hatch);
     bodyFrame("cargo_cover_link");
     const auto& limits = tree.getJoint(hinge)->limits;
     require(tree.getJoint(hinge)->child_link_name == hatch && limits && limits->lower == 0. &&
@@ -244,6 +269,62 @@ struct PresetModel {
     require(geometry.collisionPairs.size() == cargo_pair.size() &&
                 std::count(cargo_pair.begin(), cargo_pair.end(), true) >= 40,
             "Incomplete Z2 collision mask");
+    if (!cover) buildHatchSweep();
+  }
+
+  // The panel rotates on the chassis, independently of arm and finger positions.
+  // Cover the whole stroke, including any further door travel after a cancel.
+  void buildHatchSweep() {
+    const auto& m = pin.getModel();
+    const auto joint = m.getJointId(hinge);
+    require(m.parents[joint] == 0 && owner->offset[expanded[6]] == 0. &&
+                expansion.row(expanded[6]).squaredNorm() == 1.,
+            "Expected an independent chassis-mounted hatch hinge");
+    pinocchio::Data fk(m);
+    std::vector<size_t> panels;
+    for (size_t i = 0; i < bodies.size(); ++i) {
+      const auto parent = geometry.geometryObjects[i].parentJoint;
+      if (bodies[i].name == hatch) {
+        require(parent == joint, "Hatch mesh not attached to hinge");
+        panels.push_back(i);
+      }
+      if (!bodies[i].arm) continue;
+      auto& body = bodies[i];
+      // Triangle inequality along the revolute chain, including fixed
+      // offsets and the geometry's local bounding sphere.
+      double reach = geometry.geometryObjects[i].placement.act(body.center).norm() + body.half.norm();
+      for (auto j = parent; j != 0; j = m.parents[j]) {
+        const auto row = m.joints[j].idx_q();
+        const auto joint_model = pin.getUrdfModelPtr()->getJoint(m.names[j]);
+        require(joint_model && joint_model->type == urdf::Joint::REVOLUTE &&
+                    m.joints[j].nq() == 1 && expansion(row, 6) == 0.,
+                "Expected revolute arm independent of hatch");
+        for (size_t k = 0; k < body.radii.size(); ++k)
+          body.radii[k] += reach * std::abs(expansion(row, k));
+        reach += m.jointPlacements[j].translation().norm();
+      }
+    }
+    require(!panels.empty(), "Missing hatch geometry");
+    sweep.reserve(panels.size() * (sweep_steps + 1));
+    for (int k = sweep_steps; k >= 0; --k) {
+      const double angle = k * sweep_step;
+      const Eigen::VectorXd q = owner->offset + expansion.col(6) * angle;
+      pinocchio::forwardKinematics(m, fk, q);
+      for (auto id : panels) {
+        const auto& obj = geometry.geometryObjects[id];
+        const auto pose = fk.oMi[joint] * obj.placement;
+        Box box;
+        double radius = 0.;
+        for (const auto& v : *bodies[id].vertices) {
+          const Eigen::Vector3d p = pose.act(v);
+          require(p.allFinite(), "Invalid hatch sweep vertex");
+          box.extend(p);
+          radius = std::max(radius, (p - fk.oMi[joint].translation()).norm());
+        }
+        // Each intermediate vertex lies within half a step's arc of a sample.
+        sweep.push_back({id, angle, radius * sweep_step * .5, pose, box});
+      }
+    }
   }
 };
 
@@ -276,6 +357,11 @@ struct PresetState::Data {
   pinocchio::GeometryData gd;
   Eigen::VectorXd independent, q;
   std::vector<Box> boxes;
+  struct SweepBound {
+    pinocchio::SE3 pose = pinocchio::SE3::Identity();
+    double clearance = 0.;
+  };
+  std::vector<SweepBound> bounds;
 
   explicit Data(PresetScenePtr model)
       : scene(std::move(model)),
@@ -317,15 +403,18 @@ struct PresetState::Data {
     }
   }
 
-  // Tight vertex bounds for the stationary arm and the entire rotating panel.
-  Box exactBox(size_t i) const {
-    Box box;
-    for (const auto& vertex : *scene->bodies[i].vertices) {
-      const Eigen::Vector3d p = gd.oMg[i].act(vertex);
-      if (!p.allFinite()) throw std::runtime_error("Invalid sweep vertex");
-      box.extend(p);
-    }
-    return box;
+  double panelDistance(size_t i, const PanelPose& panel, double minimum) const {
+    const double lower = boxes[i].exteriorDistance(panel.box);
+    if (lower > minimum) return lower;
+    // Resolve inconclusive box bounds on the shared MPC collision meshes.
+    const auto& objects = scene->geometry.geometryObjects;
+    coal::DistanceResult result;
+    const double gap = coal::distance(
+        objects[i].geometry.get(), pinocchio::toCoalTransform3s(gd.oMg[i]),
+        objects[panel.id].geometry.get(), pinocchio::toCoalTransform3s(panel.pose),
+        coal::DistanceRequest{}, result);
+    require(std::isfinite(gap) && gap != std::numeric_limits<double>::max(), "Invalid hatch distance");
+    return gap;
   }
 };
 
@@ -371,39 +460,75 @@ double PresetState::clearance(const std::vector<double>& arm, double tolerance, 
   return closest;
 }
 
-void PresetState::checkHatchSweep(const std::vector<double>& arm) {
+void PresetState::checkHatchSweep(const Measurement& current, const Measurement* previous, HatchCheck mode) {
   const auto& scene = *d_->scene;
-  require(!scene.cover && armInBounds(arm, .01), "Invalid arm pose or top cover present");
-  // Use a private snapshot. Never write the swept angle into the measured state.
-  Data sweep(d_->scene);
-  sweep.independent = d_->independent;
-  sweep.update(arm);
-  sweep.place();
-  std::vector<std::pair<size_t, Box>> parts;
-  std::vector<size_t> panels;
-  Box panel;
-  for (size_t i = 0; i < scene.bodies.size(); ++i) {
-    if (scene.bodies[i].arm) parts.emplace_back(i, sweep.exactBox(i));
-    if (scene.bodies[i].name == hatch) {
-      panels.push_back(i);
-      panel.extend(sweep.exactBox(i));
-    }
+  require(!scene.sweep.empty(), "Hatch sweep unavailable with top cover present");
+  require(current.stamp_ns >= 0, "Invalid hatch timestamp");
+  require(mode == HatchCheck::Feedback || previous, "Missing hatch reference interval");
+  const auto place = [&](const Measurement& m) {
+    require(armInBounds(m.arm, .01), "Invalid arm pose for hatch sweep");
+    observe(m.hatch, m.picker);
+    d_->update(m.arm);
+    d_->place();
+  };
+
+  // Reserve one feedback deadline of observed surface motion, per body.
+  double scale = 0.;
+  decltype(d_->gd.oMg) last;
+  if (previous) {
+    require(previous->stamp_ns >= 0 && current.stamp_ns > previous->stamp_ns,
+            "Hatch feedback clock regression");
+    const auto dt = current.stamp_ns - previous->stamp_ns;
+    require(dt < kPresetFeedbackNs, "Hatch feedback interval exceeded");
+    scale = static_cast<double>(kPresetFeedbackNs) / dt;
+    place(*previous);
+    last = d_->gd.oMg;
   }
-  const Eigen::Vector3d center = sweep.pose(scene.hatch_id).translation();
-  const double radius = (panel.min() - center).cwiseAbs().cwiseMax((panel.max() - center).cwiseAbs()).norm();
-  constexpr double step = full_travel / 135.;
-  const double minimum = .010 + radius * step * .5;
-  for (int k = 135; k >= 0; --k) {
-    sweep.independent[6] = k * step;
-    sweep.update(arm);
-    sweep.place();
-    Box at_angle;
-    for (size_t i : panels) at_angle.extend(sweep.exactBox(i));
-    for (const auto& [id, part] : parts) {
-      if (!(at_angle.squaredExteriorDistance(part) > minimum * minimum))
-        throw std::runtime_error("Insufficient hatch sweep clearance at " + std::to_string(k * step) +
-                                 " rad: " + scene.bodies[id].name);
+  place(current);
+  if (d_->bounds.empty()) d_->bounds.resize(scene.bodies.size());
+  for (size_t i = 0; i < scene.bodies.size(); ++i) {
+    const auto& body = scene.bodies[i];
+    if (!body.arm) continue;
+    const auto& pose = d_->gd.oMg[i];
+    double motion = previous ? body.displacementBound(last[i], pose) * scale : 0.;
+    // Require the 20 mm preset clearance on both planned and measured
+    // overlap entry. The continuous feedback watch keeps the 10 mm limit.
+    const double required = mode == HatchCheck::Feedback ? hatch_clearance : .020;
+    // A sample can include two position updates in a single feedback period.
+    // Reserve that burst before starting overlap, never filter the live watch.
+    if (mode != HatchCheck::Feedback) motion *= 2.;
+    if (mode == HatchCheck::Reference) {
+      // The reference has a soft posture cost, not a tracking guarantee.
+      // Cover the whole joint interval plus the permitted picker variation.
+      motion += .01 * body.radii[7];
+      for (size_t j = 0; j < current.arm.size(); ++j)
+        motion += body.radii[j] * std::abs(current.arm[j] - previous->arm[j]);
     }
+    require(std::isfinite(motion), "Invalid arm motion for hatch sweep");
+
+    // The entire swept panel is fixed in space. Clearance can decrease by at
+    // most the body's displacement since its last full check. Never move the
+    // saved pose on a cache hit: many small changes must accumulate.
+    auto& bound = d_->bounds[i];
+    if (previous && bound.clearance > required + motion + body.displacementBound(bound.pose, pose))
+      continue;
+
+    double clearance = std::numeric_limits<double>::infinity();
+    for (const auto& panel : scene.sweep) {
+      const double minimum = required + panel.arc_margin + motion;
+      const double gap = d_->panelDistance(i, panel, minimum);
+      clearance = std::min(clearance, gap - panel.arc_margin);
+      if (gap <= minimum) {
+        const std::string reason = gap <= required + panel.arc_margin
+                                       ? "Insufficient hatch sweep clearance"
+                                       : "Insufficient hatch motion allowance";
+        throw HatchClearanceError(reason + ": " + body.name +
+                                 " angle_rad=" + std::to_string(panel.angle) +
+                                 " gap_m=" + std::to_string(gap) + " required_m=" + std::to_string(minimum) +
+                                 " motion_m=" + std::to_string(motion));
+      }
+    }
+    bound = {pose, clearance};
   }
 }
 }  // namespace zephyr::mpc::preset

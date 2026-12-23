@@ -137,6 +137,18 @@ void MotionActionServer::shutdown() {
   io_executor_->cancel();
   if (io_thread_.joinable()) io_thread_.join();
   io_executor_->remove_callback_group(io_group_);
+  std::atomic_store(&timed_, std::shared_ptr<const Commit>{});
+}
+
+TimedMotion MotionActionServer::timedMotion() const {
+  auto path = std::atomic_load(&timed_);
+  if (!path || io_stopping_) return {};
+  const auto sample = runtime_->samples.read();
+  if (!runtime_->active || runtime_->stopRequested() || path->epoch != runtime_->activation_epoch ||
+      !fresh(sample) || sample.state != MotionStatus::IDLE || sample.reason != MotionStatus::NONE ||
+      sample.activation_epoch != path->epoch || path != std::atomic_load(&timed_))
+    return {};
+  return {path->goal, path->id, sample.reference_time - path->start};
 }
 
 void MotionActionServer::streamTarget(const geometry_msgs::msg::PoseStamped& p) {
@@ -319,6 +331,13 @@ void MotionActionServer::accepted(std::shared_ptr<Handle> handle) {
     return;
   }
   const auto& g = *handle_->get_goal();
+  if (g.mode == Action::Goal::TIMED_PATH && !g.whole_body_references.empty()) {
+    // TIMED_PATH is committed without retiming. Keep the immutable action
+    // payload, not a second copy of all TCP and joint samples.
+    std::atomic_store(&timed_, std::make_shared<const Commit>(Commit{
+        handle_->get_goal(), uuidString(handle_->get_goal_id()),
+        end_time_ - g.time_from_start.back(), activation_epoch_}));
+  }
   const double reference_duration = std::max(0.0, end_time_ - sample.reference_time);
   timeout_seconds_ = motionTimeoutSeconds(g.timeout, reference_duration, g.settle_time);
   RCLCPP_INFO(node_->get_logger(), "Motion %s accepted: reference %.3f s, deadline %.3f s (%s)",
@@ -326,6 +345,7 @@ void MotionActionServer::accepted(std::shared_ptr<Handle> handle) {
               g.timeout == 0 ? "automatic" : "explicit");
 }
 void MotionActionServer::stop(uint16_t reason, const std::string& message) {
+  std::atomic_store(&timed_, std::shared_ptr<const Commit>{});
   runtime_->stream_enabled.store(false);
   stream_target_received_ = 0;
   if (stopping_) return;
@@ -340,6 +360,7 @@ void MotionActionServer::stop(uint16_t reason, const std::string& message) {
   RCLCPP_INFO(node_->get_logger(), "Motion stopping: %s", message.c_str());
 }
 void MotionActionServer::finish(bool success, const MotionSample& sample) {
+  std::atomic_store(&timed_, std::shared_ptr<const Commit>{});
   auto result = std::make_shared<Action::Result>();
   result->success = success;
   result->reason = reason_;

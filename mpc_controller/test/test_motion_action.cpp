@@ -59,12 +59,13 @@ protected:
     executor.remove_node(node->get_node_base_interface());
     reference.reset(); node.reset();
   }
-  void refresh() {
+  bool refresh() {
     sample.activation_epoch = runtime->activation_epoch.load();
     sample.received_ns = motionSteadyNs(); sample.stamp_ns = node->now().nanoseconds();
-    runtime->samples.tryWrite(sample);
+    if (!runtime->samples.tryWrite(sample)) return false;
     ocs2::SystemObservation observation; observation.time = sample.reference_time;
     reference->setCurrentObservation(observation);
+    return true;
   }
   void pump(std::chrono::milliseconds duration, bool feedback = true) {
     const auto end = std::chrono::steady_clock::now() + duration;
@@ -88,6 +89,16 @@ protected:
     return g;
   }
   Handle::SharedPtr send(const Action::Goal& g) {
+    // The server runs on a separate thread and can accept before wait() pumps
+    // feedback. Tests requiring stale data call async_send_goal directly.
+    const auto deadline = std::chrono::steady_clock::now() + 100ms;
+    while (!refresh()) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        ADD_FAILURE() << "Could not publish the test sample before sending the goal";
+        return {};
+      }
+      std::this_thread::yield();
+    }
     auto future = client->async_send_goal(g);
     if (!wait(future)) { ADD_FAILURE() << "No action acknowledgement"; return {}; }
     return future.get();
@@ -838,6 +849,7 @@ TEST_F(TimedReferenceTest, PostureUsesIdenticalCallerTimingAndRejectsStartJump) 
   auto h=send(g);ASSERT_TRUE(h);
   auto result=client->async_get_result(h);ASSERT_TRUE(wait(result));
   EXPECT_EQ(result.get().result->reason,MotionStatus::INVALID_GOAL);
+  EXPECT_FALSE(server->timedMotion().goal);
   reference->preSolverRun(10,11,ocs2::vector_t::Zero(9));EXPECT_FALSE(reference->wholeBodyReference()->solver);
   g.whole_body_references[0].posture.position={0.};
   h=send(g);ASSERT_TRUE(h);reference->preSolverRun(10,11,ocs2::vector_t::Zero(9));
@@ -848,6 +860,31 @@ TEST_F(TimedReferenceTest, PostureUsesIdenticalCallerTimingAndRejectsStartJump) 
   EXPECT_NEAR(body->sample(10.185)[3],.25,1e-10);
   EXPECT_DOUBLE_EQ(wrapped->getTargetTrajectories().timeTrajectory.back(),body->times.back());
 }
+TEST_F(TimedReferenceTest, CommittedPathUsesTheReferenceClockAndExpiresOnStop) {
+  auto g = timed();
+  g.posture_weight = 12.;
+  g.whole_body_references.resize(2);
+  for (auto& r : g.whole_body_references) {
+    r.posture.name = {"joint1"};
+    r.posture.position = {0.};
+  }
+  auto handle = send(g);
+  ASSERT_TRUE(handle);
+  sample.reference_time = 10.185;
+  pump(100ms);
+  auto path = server->timedMotion();
+  ASSERT_TRUE(path.goal);
+  ASSERT_FALSE(path.id.empty());
+  EXPECT_EQ(path.id, latest_status.goal_id);
+  EXPECT_NEAR(path.elapsed, .185, 1e-9);
+  EXPECT_EQ(path.goal->time_from_start, g.time_from_start);
+  EXPECT_TRUE(requestStop()->success);
+  EXPECT_FALSE(server->timedMotion().goal);
+  stopAck();
+  pump(80ms);
+  EXPECT_FALSE(server->timedMotion().goal);
+}
+
 TEST_F(TimedReferenceTest, RejectsInvalidTimesFramesAndAmbiguousScalingBeforeOwnership) {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   for (const auto& times : std::vector<std::vector<double>>{{}, {0.}, {.1,.2}, {0.,0.},
