@@ -159,6 +159,20 @@ protected:
   std::vector<hardware_interface::StateInterface::SharedPtr> states;
 };
 
+TEST_F(MitHoldTest, AppliedSequenceAcknowledgesCompleteFramesOnly) {
+  const auto seq = controller.export_state_interfaces();
+  ASSERT_EQ(seq.size(), 1U);
+  activate();
+  EXPECT_EQ(*seq.front()->get_optional(), 0.);
+  write_moving_command();
+  EXPECT_GT(*seq.front()->get_optional(), 0.);
+  ASSERT_TRUE(references[0]->set_value(3.0));
+  ASSERT_EQ(controller.update_and_write_commands(
+                rclcpp::Time(0), rclcpp::Duration::from_seconds(.005)),
+            controller_interface::return_type::OK);
+  EXPECT_EQ(*seq.front()->get_optional(), 0.);
+}
+
 TEST_F(MitHoldTest, RequiresPositionAndVelocityFeedback) {
   EXPECT_EQ(controller.state_interface_configuration().names,
             (std::vector<std::string>{"joint1/position", "joint1/velocity"}));

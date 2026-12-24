@@ -18,6 +18,14 @@ generate_parameter_library(
   src/mit_controller_parameters.yaml
 )
 
+# Header-only command math, usable without linking the controller plugin.
+add_library(mit_command_transition INTERFACE)
+target_compile_features(mit_command_transition INTERFACE cxx_std_17)
+target_include_directories(mit_command_transition INTERFACE
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include/mit_controller>
+)
+
 add_library(mit_controller SHARED src/mit_controller.cpp)
 target_compile_features(mit_controller PUBLIC cxx_std_17)
 target_include_directories(mit_controller PUBLIC
@@ -37,7 +45,7 @@ pluginlib_export_plugin_description_file(controller_interface mit_controller.xml
 
 install(DIRECTORY include/ DESTINATION include/mit_controller)
 install(
-  TARGETS mit_controller mit_controller_parameters
+  TARGETS mit_controller mit_controller_parameters mit_command_transition
   EXPORT export_mit_controller
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib

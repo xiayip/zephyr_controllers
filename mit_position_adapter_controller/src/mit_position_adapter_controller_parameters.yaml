@@ -32,6 +32,35 @@ mit_position_adapter_controller:
       lower_element_bounds<>: 0.0,
     }
   }
+  command_transition:
+    duration: {
+      type: double,
+      default_value: 0.0,
+      description: "Seconds to ramp PD from a pure torque command. Zero keeps legacy startup.",
+      read_only: true,
+      validation: {bounds<>: [0.0, 1.0]},
+    }
+    minimum_cycles: {
+      type: int,
+      default_value: 4,
+      description: "Minimum acknowledged updates in the PD ramp.",
+      read_only: true,
+      validation: {bounds<>: [2, 200]},
+    }
+    max_raw_velocity: {
+      type: double,
+      default_value: 0.26,
+      description: "Instantaneous speed ceiling (rad/s) during handover.",
+      read_only: true,
+      validation: {gt<>: [0.0]},
+    }
+    max_position_drift: {
+      type: double,
+      default_value: 0.002,
+      description: "Maximum departure (rad) from the stationary handover anchor.",
+      read_only: true,
+      validation: {gt<>: [0.0]},
+    }
   state_publish_rate: {
     type: double,
     default_value: 50.0,

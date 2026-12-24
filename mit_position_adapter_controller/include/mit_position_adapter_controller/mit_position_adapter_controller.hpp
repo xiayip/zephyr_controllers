@@ -13,6 +13,7 @@
 #include "gravity_compensation_model/gravity_compensation_model.hpp"
 #include "gravity_compensation_model/gravity_feedforward_shaper.hpp"
 #include "hardware_interface/handle.hpp"
+#include "mit_controller/mit_command_transition.hpp"
 #include "rclcpp/node_interfaces/node_parameters_interface.hpp"
 #include "rclcpp_lifecycle/state.hpp"
 #include "realtime_tools/realtime_buffer.hpp"
@@ -59,6 +60,21 @@ private:
     std::vector<double> kd;
   };
 
+  using Command = mit_controller::MitCommand;
+  mit_controller::MitCommandTransition transition_;
+  std::size_t sequence_index_{0};
+  double activation_id_{0};
+  PositionGains ramp_gains_;
+  // The inherited tuple is the rollback point until MIT confirms a newer frame.
+  std::vector<Command> confirmed_, last_written_, candidate_;
+  Eigen::VectorXd previous_velocities_;
+  bool transition_enabled() const noexcept {
+    return params_.command_transition.duration > 0.0;
+  }
+  double applied_sequence() const;
+  bool check_stationary_references() const;
+  bool write_commands(const std::vector<Command> &commands);
+
   struct GravityCalibration {
     std::vector<double> scale;
     std::vector<double> bias;
@@ -86,7 +102,7 @@ private:
   std::size_t find_command_interface(const std::string &full_name) const;
   std::size_t find_state_interface(const std::string &full_name) const;
   bool bind_interfaces();
-  bool initialize_references();
+  controller_interface::CallbackReturn initialize_references();
   bool update_measured_state();
   bool update_gravity_factor(double period_seconds) noexcept;
   bool
@@ -95,7 +111,6 @@ private:
                      const FrictionParameters &friction);
   bool write_position_mode(const PositionGains &gains);
   void publish_mit_state(const rclcpp::Time &time, double period_seconds,
-                         const PositionGains &gains,
                          const GravityCalibration &gravity_calibration);
 
   using MitStatePublisher =

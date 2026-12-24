@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -10,6 +11,7 @@
 #include "rclcpp_lifecycle/state.hpp"
 
 #include "mit_controller/mit_controller_parameters.hpp"
+#include "mit_controller/mit_command_transition.hpp"
 
 namespace mit_controller {
 
@@ -40,6 +42,8 @@ public:
 protected:
   std::vector<hardware_interface::CommandInterface::SharedPtr>
   on_export_reference_interfaces_list() override;
+  std::vector<hardware_interface::StateInterface::SharedPtr>
+  on_export_state_interfaces_list() override;
   bool on_set_chained_mode(bool chained_mode) override;
 
 private:
@@ -51,13 +55,9 @@ private:
     std::size_t t_ff;
   };
 
-  struct Command {
-    double position;
-    double velocity;
-    double kp;
-    double kd;
-    double t_ff;
-  };
+  using Command = MitCommand;
+  hardware_interface::StateInterface::SharedPtr applied_sequence_;
+  std::uint64_t sequence_{0};
 
   std::size_t find_command_interface(const std::string &full_name) const;
   std::size_t find_state_interface(const std::string &full_name) const;

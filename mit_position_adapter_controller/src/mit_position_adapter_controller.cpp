@@ -16,13 +16,14 @@ constexpr std::array<const char *, 2> kStateInterfaces = {"position",
                                                           "velocity"};
 constexpr std::array<const char *, 2> kReferenceInterfaces = {"position",
                                                               "velocity"};
-constexpr std::array<const char *, 12> kMitStateInterfaces = {
+constexpr std::array<const char *, 14> kMitStateInterfaces = {
     "position_reference",       "velocity_reference",
     "raw_gravity_torque",       "scaled_gravity_torque",
     "gravity_factor",           "feedforward_torque",
     "position_feedback_torque", "velocity_feedback_torque",
     "commanded_torque",         "raw_friction_torque",
     "friction_compensation_torque", "target_feedforward_torque",
+    "activation_id", "transition_ready",
 };
 
 bool finite_nonnegative(const double value) {
@@ -211,6 +212,18 @@ MitPositionAdapterController::on_configure(const rclcpp_lifecycle::State &) {
     }
   }
   position_gains_buffer_.initRT({params_.position_kp, params_.position_kd});
+  ramp_gains_ = {params_.position_kp, params_.position_kd};
+  confirmed_.resize(joint_count);
+  previous_velocities_.resize(joint_count);
+  candidate_.resize(joint_count);
+  last_written_.resize(joint_count);
+  const auto &cfg = params_.command_transition;
+  if (!std::isfinite(cfg.duration) || !std::isfinite(cfg.max_raw_velocity) ||
+      !std::isfinite(cfg.max_position_drift)) {
+    RCLCPP_ERROR(get_node()->get_logger(),
+                 "Nonfinite command transition limits");
+    return controller_interface::CallbackReturn::ERROR;
+  }
 
   const auto friction = friction_parameters(params_);
   friction_torque_limits_ = parameter_vector(
@@ -367,6 +380,9 @@ MitPositionAdapterController::state_interface_configuration() const {
       configuration.names.push_back(joint + "/" + interface_name);
     }
   }
+  if (transition_enabled())
+    configuration.names.push_back(params_.downstream_controller +
+                                  "/applied_sequence");
   return configuration;
 }
 
@@ -423,6 +439,9 @@ bool MitPositionAdapterController::bind_interfaces() {
       velocity_state_indices_.push_back(
           find_state_interface(joint + "/velocity"));
     }
+    if (transition_enabled())
+      sequence_index_ = find_state_interface(params_.downstream_controller +
+                                             "/applied_sequence");
   } catch (const std::exception &error) {
     RCLCPP_ERROR(get_node()->get_logger(),
                  "MIT position adapter interface binding failed: %s",
@@ -432,14 +451,19 @@ bool MitPositionAdapterController::bind_interfaces() {
   return true;
 }
 
-bool MitPositionAdapterController::initialize_references() {
+controller_interface::CallbackReturn
+MitPositionAdapterController::initialize_references() {
+  using Result = controller_interface::CallbackReturn;
   const auto *gains = position_gains_buffer_.readFromRT();
   if (!gains || gains->kp.size() != params_.joints.size() ||
       gains->kd.size() != params_.joints.size()) {
-    return false;
+    return Result::ERROR;
   }
   Eigen::VectorXd initial_feedforward(
       static_cast<Eigen::Index>(params_.joints.size()));
+  transition_ = {};
+  activation_id_ = static_cast<double>(get_node()->now().nanoseconds() / 1000);
+  bool pure = transition_enabled() && is_in_chained_mode();
   for (std::size_t index = 0; index < params_.joints.size(); ++index) {
     const auto measured_position =
         state_interfaces_[position_state_indices_[index]].get_optional();
@@ -447,7 +471,7 @@ bool MitPositionAdapterController::initialize_references() {
       RCLCPP_ERROR(get_node()->get_logger(),
                    "No finite startup position for joint '%s'",
                    params_.joints[index].c_str());
-      return false;
+      return Result::ERROR;
     }
     measured_positions_[static_cast<Eigen::Index>(index)] = *measured_position;
 
@@ -457,7 +481,7 @@ bool MitPositionAdapterController::initialize_references() {
       RCLCPP_ERROR(get_node()->get_logger(),
                    "No finite startup velocity for joint '%s'",
                    params_.joints[index].c_str());
-      return false;
+      return Result::ERROR;
     }
     measured_velocities_[static_cast<Eigen::Index>(index)] = *measured_velocity;
 
@@ -478,37 +502,56 @@ bool MitPositionAdapterController::initialize_references() {
       RCLCPP_ERROR(get_node()->get_logger(),
                    "No finite downstream MIT tuple for joint '%s'",
                    params_.joints[index].c_str());
-      return false;
+      return Result::ERROR;
     }
-    // A motor-side preload is torque support, not a JTC position goal.
-    // Start a stationary reference at measured q and transfer the complete
-    // old feedback/feedforward contribution into the initial t_ff instead.
+    confirmed_[index] = {*old_position, *old_velocity, *old_kp, *old_kd,
+                         *old_feedforward};
+    pure = pure && confirmed_[index].pure_torque();
     position_references_[index] = *measured_position;
     velocity_references_[index] = 0.0;
-    const double measured_velocity_value =
-        measured_velocities_[static_cast<Eigen::Index>(index)];
-    const double old_torque =
-        *old_kp * (*old_position - *measured_position) +
-        *old_kd * (*old_velocity - measured_velocity_value) + *old_feedforward;
-    const double new_feedback_torque =
-        gains->kp[index] * (position_references_[index] - *measured_position) +
-        gains->kd[index] *
-            (velocity_references_[index] - measured_velocity_value);
-    initial_feedforward[static_cast<Eigen::Index>(index)] =
-        old_torque - new_feedback_torque;
-    const double limit = params_.gravity_compensation.torque_limit.empty()
-                             ? 1.0e6
-                             : params_.gravity_compensation.torque_limit[index];
-    if (!std::isfinite(initial_feedforward[static_cast<Eigen::Index>(index)]) ||
-        std::abs(initial_feedforward[static_cast<Eigen::Index>(index)]) >
-            limit) {
-      // reset() clamps internally. Reject before writing any downstream
-      // command instead of silently dropping load torque during takeover.
+  }
+
+  // Choose one strategy for the complete arm before touching any command
+  // handle. Preserve the full torque-equivalent transfer for preloaded PD.
+  const auto &cfg = params_.command_transition;
+  for (std::size_t i = 0; i < confirmed_.size(); ++i) {
+    const auto &old = confirmed_[i];
+    const double q = measured_positions_[i], dq = measured_velocities_[i];
+    if (pure && (std::abs(q - old.position) > cfg.max_position_drift ||
+                 std::abs(dq) > cfg.max_raw_velocity)) {
       RCLCPP_ERROR(get_node()->get_logger(),
-                   "Startup feedforward for '%s' exceeds the configured limit",
-                   params_.joints[index].c_str());
-      return false;
+                   "Moving at torque handover: %s delta_q=%.7f dq=%.7f",
+                   params_.joints[i].c_str(), q - old.position, dq);
+      return Result::FAILURE;
     }
+    const double old_torque = old.torque(q, dq);
+    const double feedback = pure ? 0.0 : -gains->kd[i] * dq;
+    const double required = old_torque - feedback;
+    const auto &limits = params_.gravity_compensation.torque_limit;
+    const double limit = limits.empty() ? 1.0e6 : limits[i];
+    if (!finite_absolute_bounded(required, limit)) {
+      // reset() would clamp this. Reject before any write instead.
+      RCLCPP_ERROR(get_node()->get_logger(),
+                   "Startup feedforward for '%s' rejected: required=%.6f Nm "
+                   "limit=%.6f Nm old_torque=%.6f new_feedback=%.6f "
+                   "q=%.7f dq=%.7f old_q=%.7f old_dq=%.7f old_kp=%.6f "
+                   "old_kd=%.6f old_t_ff=%.6f new_kp=%.6f new_kd=%.6f",
+                   params_.joints[i].c_str(), required, limit, old_torque,
+                   feedback, q, dq, old.position, old.velocity, old.kp, old.kd,
+                   old.t_ff, gains->kp[i], gains->kd[i]);
+      return std::isfinite(required) ? Result::FAILURE : Result::ERROR;
+    }
+    initial_feedforward[i] = required;
+  }
+  if (pure) {
+    const double seq = applied_sequence();
+    if (!std::isfinite(seq) || seq <= 0 || activation_id_ <= 0) {
+      RCLCPP_ERROR(get_node()->get_logger(),
+                   "No complete MIT frame at torque handover");
+      return Result::FAILURE;
+    }
+    ramp_gains_ = *gains;
+    transition_.start(cfg.duration, cfg.minimum_cycles, seq);
   }
 
   raw_gravity_torques_.setZero();
@@ -524,23 +567,38 @@ bool MitPositionAdapterController::initialize_references() {
       !gravity_model_.compute(measured_positions_, raw_gravity_torques_)) {
     RCLCPP_ERROR(get_node()->get_logger(),
                  "Failed to compute initial Pinocchio gravity torque");
-    return false;
+    return Result::ERROR;
   }
   if (!feedforward_shaper_.reset(initial_feedforward) ||
       !feedforward_shaper_.update(target_feedforward_torques_, 0.0,
-                                 feedforward_torques_)) {
+                                  feedforward_torques_)) {
     RCLCPP_ERROR(get_node()->get_logger(),
                  "Failed to initialize feed-forward transition");
-    return false;
+    return Result::ERROR;
   }
   for (std::size_t index = 0; index < params_.joints.size(); ++index) {
     const auto reference_offset = index * kReferenceInterfaces.size();
-    (void)reference_handles_[reference_offset]->set_value(
-        position_references_[index]);
-    (void)reference_handles_[reference_offset + 1]->set_value(
-        velocity_references_[index]);
+    if (!reference_handles_[reference_offset]->set_value(
+            position_references_[index]) ||
+        !reference_handles_[reference_offset + 1]->set_value(0.0))
+      return Result::ERROR;
   }
-  return write_position_mode(*gains);
+  last_written_ = confirmed_;
+  return write_position_mode(*gains) ? Result::SUCCESS : Result::ERROR;
+}
+
+double MitPositionAdapterController::applied_sequence() const {
+  return state_interfaces_[sequence_index_].get_optional().value_or(0.);
+}
+
+bool MitPositionAdapterController::check_stationary_references() const {
+  for (std::size_t i = 0; i < position_references_.size(); ++i) {
+    const auto q = reference_handles_[2 * i]->get_optional();
+    const auto v = reference_handles_[2 * i + 1]->get_optional();
+    if (!q || !v || *q != position_references_[i] || *v != 0.0)
+      return false;
+  }
+  return true;
 }
 
 bool MitPositionAdapterController::update_measured_state() {
@@ -556,6 +614,8 @@ bool MitPositionAdapterController::update_measured_state() {
         state_interfaces_[velocity_state_indices_[index]].get_optional();
     if (velocity && std::isfinite(*velocity)) {
       measured_velocities_[static_cast<Eigen::Index>(index)] = *velocity;
+    } else if (!transition_.ready()) {
+      return false;
     }
   }
   return true;
@@ -587,7 +647,7 @@ bool MitPositionAdapterController::update_feedforward(
     const double period_seconds,
     const GravityCalibration &gravity_calibration,
     const FrictionParameters &friction) {
-  if (!update_measured_state() || !update_gravity_factor(period_seconds)) {
+  if (!update_gravity_factor(period_seconds)) {
     return false;
   }
   if (gravity_compensation_enabled_) {
@@ -631,27 +691,38 @@ bool MitPositionAdapterController::update_feedforward(
                                    feedforward_torques_);
 }
 
+bool MitPositionAdapterController::write_commands(const std::vector<Command> &frame) {
+  for (std::size_t i = 0; i < frame.size(); ++i) {
+    const auto &idx = command_indices_[i];
+    const auto &c = frame[i];
+    if (!command_interfaces_[idx.position].set_value(c.position) ||
+        !command_interfaces_[idx.velocity].set_value(c.velocity) ||
+        !command_interfaces_[idx.kp].set_value(c.kp) ||
+        !command_interfaces_[idx.kd].set_value(c.kd) ||
+        !command_interfaces_[idx.t_ff].set_value(c.t_ff))
+      return false;
+  }
+  return true;
+}
+
 bool MitPositionAdapterController::write_position_mode(
     const PositionGains &gains) {
-  for (std::size_t index = 0; index < params_.joints.size(); ++index) {
-    const auto &indices = command_indices_[index];
-    if (!command_interfaces_[indices.position].set_value(
-            position_references_[index]) ||
-        !command_interfaces_[indices.velocity].set_value(
-            velocity_references_[index]) ||
-        !command_interfaces_[indices.kp].set_value(gains.kp[index]) ||
-        !command_interfaces_[indices.kd].set_value(gains.kd[index]) ||
-        !command_interfaces_[indices.t_ff].set_value(
-            feedforward_torques_[static_cast<Eigen::Index>(index)])) {
-      return false;
-    }
+  for (std::size_t i = 0; i < candidate_.size(); ++i) {
+    candidate_[i] =
+        transition_.apply({position_references_[i], velocity_references_[i],
+                           gains.kp[i], gains.kd[i], feedforward_torques_[i]});
   }
+  if (!write_commands(candidate_)) {
+    (void)write_commands(last_written_);
+    return false;
+  }
+  last_written_.swap(candidate_);
   return true;
 }
 
 void MitPositionAdapterController::publish_mit_state(
     const rclcpp::Time &time, const double period_seconds,
-    const PositionGains &gains, const GravityCalibration &gravity_calibration) {
+    const GravityCalibration &gravity_calibration) {
   if (!realtime_mit_state_publisher_ || !std::isfinite(period_seconds) ||
       period_seconds < 0.0) {
     return;
@@ -669,10 +740,10 @@ void MitPositionAdapterController::publish_mit_state(
   for (std::size_t index = 0; index < params_.joints.size(); ++index) {
     const auto eigen_index = static_cast<Eigen::Index>(index);
     const double position_feedback =
-        gains.kp[index] *
+        last_written_[index].kp *
         (position_references_[index] - measured_positions_[eigen_index]);
     const double velocity_feedback =
-        gains.kd[index] *
+        last_written_[index].kd *
         (velocity_references_[index] - measured_velocities_[eigen_index]);
     const double scaled_gravity =
         current_gravity_factor_ *
@@ -692,23 +763,42 @@ void MitPositionAdapterController::publish_mit_state(
     values[9] = raw_friction_torques_[eigen_index];
     values[10] = friction_compensation_torques_[eigen_index];
     values[11] = target_feedforward_torques_[eigen_index];
+    values[12] = activation_id_;
+    values[13] = transition_.ready() ? 1.0 : 0.0;
   }
   realtime_mit_state_publisher_->unlockAndPublish();
 }
 
 controller_interface::CallbackReturn
 MitPositionAdapterController::on_activate(const rclcpp_lifecycle::State &) {
-  if (!bind_interfaces() || !initialize_references()) {
-    return controller_interface::CallbackReturn::ERROR;
+  using Result = controller_interface::CallbackReturn;
+  const auto result = bind_interfaces() ? initialize_references() : Result::ERROR;
+  if (result != Result::SUCCESS) {
+    command_indices_.clear();
+    position_state_indices_.clear();
+    velocity_state_indices_.clear();
+    // Jazzy sets chained mode before activation, then withdraws the references
+    // on failure. Leaving that flag set makes it skip re-exposing the same
+    // interfaces on the next strict switch (including a request for Sleep).
+    if (result == Result::FAILURE && is_in_chained_mode() &&
+        !set_chained_mode(false)) {
+      RCLCPP_ERROR(get_node()->get_logger(),
+                   "Failed to release chained mode after rejected activation");
+      return Result::ERROR;
+    }
   }
-  return controller_interface::CallbackReturn::SUCCESS;
+  return result;
 }
 
 controller_interface::CallbackReturn
 MitPositionAdapterController::on_deactivate(const rclcpp_lifecycle::State &) {
-  const auto *gains = position_gains_buffer_.readFromRT();
+  // The final output cycle can fall between the last adapter tick and stop.
+  // A pending request without an MIT acknowledgement is never promoted.
+  const bool pending = !command_indices_.empty() && !transition_.ready() &&
+                       !transition_.fresh(applied_sequence());
   const bool hold_written =
-      command_indices_.empty() || (gains && write_position_mode(*gains));
+      command_indices_.empty() ||
+      write_commands(pending ? confirmed_ : last_written_);
   command_indices_.clear();
   position_state_indices_.clear();
   velocity_state_indices_.clear();
@@ -741,6 +831,58 @@ MitPositionAdapterController::update_and_write_commands(
       friction->velocity_smoothing.size() != params_.joints.size()) {
     return controller_interface::return_type::ERROR;
   }
+  if (!transition_.ready()) {
+    // JTC may own the interfaces but must not begin or queue a trajectory
+    // until the whole frame at full gain has passed the output stage.
+    const auto seq = applied_sequence();
+    const bool fresh = transition_.fresh(seq);
+    if (fresh)
+      std::copy(last_written_.begin(), last_written_.end(), confirmed_.begin());
+    const auto fail = [this](const char *reason) {
+      // Do not leave a pending gain step in the downstream references.
+      last_written_ = confirmed_;
+      (void)write_commands(confirmed_);
+      transition_.fault();
+      RCLCPP_ERROR(get_node()->get_logger(), "MIT torque handover failed: %s",
+                   reason);
+      return controller_interface::return_type::ERROR;
+    };
+    if (!check_stationary_references())
+      return fail("unexpected reference before READY");
+    if (ramp_gains_.kp != gains->kp || ramp_gains_.kd != gains->kd)
+      return fail("gains changed during handover");
+    previous_velocities_ = measured_velocities_;
+    if (!update_measured_state())
+      return fail("invalid joint feedback");
+    const auto &cfg = params_.command_transition;
+    bool quiet = true;
+    for (std::size_t i = 0; i < params_.joints.size(); ++i) {
+      if (std::abs(measured_positions_[i] - position_references_[i]) >
+          cfg.max_position_drift)
+        return fail("position drift");
+      // Use the same 0.1 rad/s standstill criterion as BT for persistent
+      // directional speed. One noisy sample below the hard limit is allowed.
+      constexpr double settled = 0.1;
+      const double v = measured_velocities_[i], prev = previous_velocities_[i];
+      if (std::abs(v) > cfg.max_raw_velocity ||
+          (v > settled && prev > settled) || (v < -settled && prev < -settled))
+        quiet = false;
+    }
+    if (!transition_.advance(period.seconds(), seq, quiet))
+      return fail(
+          "invalid period, output acknowledgement or transition timeout");
+    // On an isolated overspeed sample keep the exact last output. No change
+    // to the shaper, gains or READY until fresh, quiet feedback returns.
+    if (!fresh || !quiet)
+      return controller_interface::return_type::OK;
+    if (!transition_.ready() &&
+        (!update_feedforward(period.seconds(), *gravity_calibration,
+                             *friction) ||
+         !write_position_mode(ramp_gains_)))
+      return fail("invalid feedforward or command write");
+    publish_mit_state(time, period.seconds(), *gravity_calibration);
+    return controller_interface::return_type::OK;
+  }
   for (std::size_t index = 0; index < params_.joints.size(); ++index) {
     const auto reference_offset = index * kReferenceInterfaces.size();
     const auto position_reference =
@@ -771,16 +913,16 @@ MitPositionAdapterController::update_and_write_commands(
           velocity_references_[index]);
     }
   }
-  if (!update_feedforward(period.seconds(), *gravity_calibration, *friction)) {
+  if (!update_measured_state() ||
+      !update_feedforward(period.seconds(), *gravity_calibration, *friction)) {
     RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(),
                           1000,
                           "Invalid feed-forward input; retaining the "
                           "previous feed-forward torque");
   }
-  if (!write_position_mode(*gains)) {
+  if (!write_position_mode(*gains))
     return controller_interface::return_type::ERROR;
-  }
-  publish_mit_state(time, period.seconds(), *gains, *gravity_calibration);
+  publish_mit_state(time, period.seconds(), *gravity_calibration);
   return controller_interface::return_type::OK;
 }
 

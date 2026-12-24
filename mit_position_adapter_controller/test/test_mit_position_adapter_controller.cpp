@@ -179,13 +179,14 @@ TEST(MitPositionAdapterControllerTest, PreservesEquivalentTorqueOnActivation) {
 
 class AdapterHandoverTest : public ::testing::Test {
 protected:
-  void configure(double torque_limit = 20.0, double torque_rate = 10000.0) {
+  void configure(double torque_limit = 20.0, double torque_rate = 10000.0,
+                 double kd = 4.0) {
     rclcpp::NodeOptions options;
     options.parameter_overrides(
         {rclcpp::Parameter("joints", std::vector<std::string>{"joint1"}),
          rclcpp::Parameter("downstream_controller", "mit_output"),
          rclcpp::Parameter("position_kp", std::vector<double>{120.0}),
-         rclcpp::Parameter("position_kd", std::vector<double>{4.0}),
+         rclcpp::Parameter("position_kd", std::vector<double>{kd}),
          rclcpp::Parameter("gravity_compensation.enabled", true),
          rclcpp::Parameter("gravity_compensation.factor", 1.0),
          rclcpp::Parameter("gravity_compensation.factor_transition_duration",
@@ -198,8 +199,7 @@ protected:
     ASSERT_EQ(
         controller.init("adapter_handover", kPendulumUrdf, 200, "", options),
         controller_interface::return_type::OK);
-    ASSERT_EQ(controller.on_configure(rclcpp_lifecycle::State()),
-              controller_interface::CallbackReturn::SUCCESS);
+    ASSERT_EQ(controller.configure().label(), "inactive");
     references = controller.export_reference_interfaces();
     commands = {make_command_interface("mit_output", "joint1/position", 0.0),
                 make_command_interface("mit_output", "joint1/velocity", 0.0),
@@ -287,10 +287,40 @@ TEST_F(AdapterHandoverTest,
   configure(1.0);
   ASSERT_TRUE(commands[0]->set_value(-9.80665 / 150.0));
   EXPECT_EQ(controller.on_activate(rclcpp_lifecycle::State()),
-            controller_interface::CallbackReturn::ERROR);
+            controller_interface::CallbackReturn::FAILURE);
   EXPECT_DOUBLE_EQ(*commands[0]->get_optional(), -9.80665 / 150.0);
   EXPECT_DOUBLE_EQ(*commands[2]->get_optional(), 150.0);
   EXPECT_DOUBLE_EQ(*commands[4]->get_optional(), 0.0);
+}
+
+TEST_F(AdapterHandoverTest, VelocitySpikeRejectsButKeepsConfiguredChain) {
+  configure(1.0, 10.0, 6.0);
+  ASSERT_TRUE(commands[2]->set_value(0.0));
+  ASSERT_TRUE(commands[3]->set_value(0.0));
+  ASSERT_TRUE(commands[4]->set_value(-0.05));
+  ASSERT_TRUE(velocity->set_value(0.2));
+  // -0.05 + 6 * 0.2 = 1.15 Nm. A refusal must not write a partial tuple.
+  ASSERT_TRUE(controller.set_chained_mode(true));
+  EXPECT_EQ(controller.get_node()->activate().label(), "inactive");
+  EXPECT_FALSE(controller.is_in_chained_mode());
+  EXPECT_DOUBLE_EQ(*commands[2]->get_optional(), 0.0);
+  EXPECT_DOUBLE_EQ(*commands[3]->get_optional(), 0.0);
+  EXPECT_DOUBLE_EQ(*commands[4]->get_optional(), -0.05);
+  ASSERT_TRUE(velocity->set_value(-0.2));
+  ASSERT_TRUE(controller.set_chained_mode(true));
+  EXPECT_EQ(controller.get_node()->activate().label(), "inactive");
+  EXPECT_FALSE(controller.is_in_chained_mode());
+  ASSERT_TRUE(position->set_value(0.12));
+  ASSERT_TRUE(velocity->set_value(0.01));
+  ASSERT_TRUE(controller.set_chained_mode(true));
+  EXPECT_EQ(controller.get_node()->activate().label(), "active");
+  EXPECT_TRUE(controller.is_in_chained_mode());
+  EXPECT_DOUBLE_EQ(*references[0]->get_optional(), 0.12);
+  EXPECT_DOUBLE_EQ(*references[1]->get_optional(), 0.0);
+  EXPECT_DOUBLE_EQ(*commands[3]->get_optional(), 6.0);
+  EXPECT_NEAR(*commands[4]->get_optional(), 0.01, 1e-12);
+  EXPECT_NEAR(*commands[4]->get_optional() - 6.0 * 0.01, -0.05, 1e-12);
+  EXPECT_EQ(controller.get_node()->deactivate().label(), "inactive");
 }
 
 TEST_F(AdapterHandoverTest, StartupBlendStillHonorsTorqueRateLimit) {

@@ -7,6 +7,7 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(control_msgs REQUIRED)
+find_package(mit_controller REQUIRED)
 find_package(controller_interface REQUIRED)
 find_package(generate_parameter_library REQUIRED)
 find_package(gravity_compensation_model REQUIRED)
@@ -28,7 +29,8 @@ target_include_directories(mit_position_adapter_controller PUBLIC
   $<INSTALL_INTERFACE:include/mit_position_adapter_controller>
 )
 target_link_libraries(
-  mit_position_adapter_controller PUBLIC mit_position_adapter_controller_parameters)
+  mit_position_adapter_controller PUBLIC mit_position_adapter_controller_parameters
+  mit_controller::mit_command_transition)
 ament_target_dependencies(mit_position_adapter_controller PUBLIC
   control_msgs
   controller_interface
@@ -54,7 +56,6 @@ install(
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  find_package(mit_controller REQUIRED)
   ament_add_gtest(
     test_mit_position_adapter_controller
     test/test_mit_position_adapter_controller.cpp
@@ -90,7 +91,7 @@ endif()
 
 ament_export_dependencies(
   control_msgs controller_interface gravity_compensation_model
-  hardware_interface realtime_tools)
+  hardware_interface mit_controller realtime_tools)
 ament_export_libraries(mit_position_adapter_controller)
 ament_export_targets(export_mit_position_adapter_controller HAS_LIBRARY_TARGET)
 ament_package()

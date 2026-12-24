@@ -286,12 +286,16 @@ TEST_F(PositionFrictionTest,
   ASSERT_TRUE(message);
   ASSERT_EQ(message->interface_values.size(), 1U);
   const auto &v = message->interface_values[0];
-  ASSERT_EQ(v.interface_names.size(), 12U);
-  ASSERT_EQ(v.values.size(), 12U);
+  ASSERT_EQ(v.interface_names.size(), 14U);
+  ASSERT_EQ(v.values.size(), 14U);
   EXPECT_EQ(v.interface_names[5], "feedforward_torque");
   EXPECT_EQ(v.interface_names[8], "commanded_torque");
   EXPECT_EQ(v.interface_names[9], "raw_friction_torque");
   EXPECT_EQ(v.interface_names[10], "friction_compensation_torque");
+  EXPECT_EQ(v.interface_names[12], "activation_id");
+  EXPECT_EQ(v.interface_names[13], "transition_ready");
+  EXPECT_GT(v.values[12], 0.);
+  EXPECT_EQ(v.values[13], 1.);
   EXPECT_EQ(v.interface_names[11], "target_feedforward_torque");
   EXPECT_NEAR(v.values[9], .4 * std::tanh(1.) + .008, 1e-12);
   EXPECT_DOUBLE_EQ(v.values[10], .1);

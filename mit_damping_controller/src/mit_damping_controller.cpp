@@ -11,11 +11,11 @@ namespace mit_damping_controller {
 namespace {
 constexpr std::array<const char *, 5> kMitInterfaces = {"position", "velocity",
                                                         "kp", "kd", "t_ff"};
-constexpr std::array<const char *, 10> kStateFields = {
+constexpr std::array<const char *, 11> kStateFields = {
     "position",           "raw_velocity",          "filtered_velocity",
     "raw_gravity_torque", "scaled_gravity_torque", "gravity_factor",
     "damping_torque",     "soft_limit_torque",     "target_torque",
-    "commanded_torque"};
+    "commanded_torque", "transition_complete"};
 
 bool finite_nonnegative(const double value) {
   return std::isfinite(value) && value >= 0.0;
@@ -564,6 +564,7 @@ void MitDampingController::publish_state(const rclcpp::Time &time,
                 old_command_weight * transition_kd_[eigen_index] *
                     (velocity_command - measured_velocities_[eigen_index]) +
                 commanded_torques_[eigen_index];
+    values[10] = transition_complete ? 1.0 : 0.0;
   }
   realtime_state_publisher_->unlockAndPublish();
 }

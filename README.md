@@ -86,6 +86,31 @@ Both position and velocity **state** interfaces are required by `mit_controller`
   initial `t_ff`, accounting for both old and new gains and measured velocity.
   Nonfinite startup feedback/commands or an initial feed-forward outside the
   configured torque limit reject activation before changing downstream commands.
+  A finite out-of-range request returns lifecycle `FAILURE` so the adapter stays
+  configured. It clears the pending chained-mode flag so the controller manager
+  makes the references available again on the next switch.
+  Invalid feedback, a nonfinite command or an internal failure still returns
+  `ERROR`. The rejection log records the required and allowed torque, measured
+  position and velocity, inherited MIT tuple and new gains.
+- With `command_transition.duration > 0`, a chained adapter receiving pure
+  torque on **every** joint (zero Kp, Kd and velocity reference) inherits each
+  feed-forward unchanged at measured position and zero reference velocity.
+  This avoids folding an instantaneous speed sample into the initial torque.
+  Preloaded PD commands retain the equivalent-torque transfer above.
+- Zephyr ramps Kd with progress and Kp with its square over at least 20 ms
+  and four acknowledged steps. The MIT controller exports `applied_sequence`
+  after writing a complete, unmodified frame to its hardware interfaces.
+  This confirms a software write only. During the ramp, deactivation reuses
+  the last confirmed frame. Motion references, gain changes, invalid feedback,
+  excessive position drift and a timeout 100 ms beyond the configured duration
+  fail the handover.
+- BT waits for Damping to report `transition_complete` and a fresh standstill
+  window before switching. The raw speed ceiling (0.26 rad/s) and drift bound
+  (0.002 rad) apply to all joints. During the ramp a raw speed spike over the
+  ceiling or consecutive same-direction speeds above 0.1 rad/s pause progress.
+  BT requires a fresh `~/mit_state` with the current `activation_id` and
+  `transition_ready=1` on all joints before proceeding. This indicates PD
+  handover completion only. The gravity blend can still be active.
 - Startup uses one feed-forward blend from inherited torque to calibrated
   Pinocchio gravity. `gravity_compensation.factor` starts at its configured value;
   changes to that factor **after activation** still use the existing factor ramp.

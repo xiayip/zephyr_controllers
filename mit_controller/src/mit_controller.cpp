@@ -53,6 +53,10 @@ MitController::on_configure(const rclcpp_lifecycle::State &) {
   command_indices_.clear();
   position_state_indices_.clear();
   velocity_state_indices_.clear();
+  applied_sequence_ = std::make_shared<hardware_interface::StateInterface>(
+      get_node()->get_name(), "applied_sequence", "double");
+  if (!applied_sequence_->set_value(0.0))
+    return controller_interface::CallbackReturn::ERROR;
   reference_handles_.clear();
   reference_handles_.reserve(joint_count * kMitInterfaces.size());
   for (const auto &joint : params_.joints) {
@@ -88,6 +92,11 @@ MitController::state_interface_configuration() const {
     configuration.names.push_back(joint + "/velocity");
   }
   return configuration;
+}
+
+std::vector<hardware_interface::StateInterface::SharedPtr>
+MitController::on_export_state_interfaces_list() {
+  return {applied_sequence_};
 }
 
 std::vector<hardware_interface::CommandInterface::SharedPtr>
@@ -181,13 +190,10 @@ bool MitController::write_joint_command(const std::size_t joint_index,
                         : hold_measured_velocities_[joint_index];
   const double delta = position - previous.position;
   if (std::abs(delta) > params_.max_position_step) {
-    const auto torque = [q, dq](const Command &c) {
-      return c.kp * (c.position - q) + c.kd * (c.velocity - dq) + c.t_ff;
-    };
     const double alpha = params_.max_position_step / std::abs(delta);
-    const double previous_torque = torque(previous);
+    const double previous_torque = previous.torque(q, dq);
     const double blended_torque =
-        previous_torque + alpha * (torque(applied) - previous_torque);
+        previous_torque + alpha * (applied.torque(q, dq) - previous_torque);
     applied.position =
         previous.position + std::clamp(delta, -params_.max_position_step,
                                        params_.max_position_step);
@@ -335,7 +341,8 @@ bool MitController::write_hold() {
 
 controller_interface::CallbackReturn
 MitController::on_activate(const rclcpp_lifecycle::State &) {
-  if (!bind_interfaces() || !initialize_hold()) {
+  if (!applied_sequence_->set_value(0.0) || !bind_interfaces() ||
+      !initialize_hold()) {
     return controller_interface::CallbackReturn::ERROR;
   }
   return controller_interface::CallbackReturn::SUCCESS;
@@ -371,6 +378,11 @@ MitController::update_reference_from_subscribers(const rclcpp::Time &,
 controller_interface::return_type
 MitController::update_and_write_commands(const rclcpp::Time &,
                                          const rclcpp::Duration &) {
+  // A nonzero sequence acknowledges an unmodified, complete command frame
+  // written to the hardware interfaces (not a CAN or a motor acknowledgement).
+  if (!applied_sequence_->set_value(0.0))
+    return controller_interface::return_type::ERROR;
+  bool exact = is_in_chained_mode();
   if (is_in_chained_mode()) {
     holding_ = false;
   }
@@ -387,6 +399,7 @@ MitController::update_and_write_commands(const rclcpp::Time &,
                        std::isfinite(*t_ff);
     if (!valid ||
         (is_in_chained_mode() && !capture_hold(index, last_commands_[index]))) {
+      exact = false;
       RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(),
                             1000,
                             "Invalid MIT reference/feedback for joint '%s'; "
@@ -406,10 +419,14 @@ MitController::update_and_write_commands(const rclcpp::Time &,
       return controller_interface::return_type::ERROR;
     }
     if (is_in_chained_mode()) {
+      const auto &applied = last_commands_[index];
+      exact = exact && applied.position == *position && applied.t_ff == *t_ff;
       // Cache the tuple actually written, not an unachieved stepped request.
       (void)capture_hold(index, last_commands_[index]);
     }
   }
+  if (exact && !applied_sequence_->set_value(static_cast<double>(++sequence_)))
+    return controller_interface::return_type::ERROR;
   holding_ = !is_in_chained_mode();
   return controller_interface::return_type::OK;
 }
