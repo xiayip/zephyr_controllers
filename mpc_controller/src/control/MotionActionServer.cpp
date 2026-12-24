@@ -7,9 +7,48 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace zephyr::mpc {
 namespace {
+constexpr int64_t feedback_timeout_ns = 200000000;
+// Two 50 ms measured-motion windows. Only distinct feedback timestamps
+// can advance this check, never the number of SetBool requests.
+constexpr int64_t quiet_window_ns = 100000000;
+std::string speedDetail(const MotionSample& sample, const MotionSample::SpeedLimits& limits) {
+  constexpr const char* names[] = {"tcp_m_s", "tcp_rad_s", "joint_rad_s", "base_m_s", "base_rad_s"};
+  std::ostringstream out;
+  out << "speeds_valid=" << sample.speeds.valid;
+  const auto field = [&](const char* name, double value, double limit) {
+    out << ' ' << name << '=' << value << '/' << limit;
+    if (!std::isfinite(value) || value < 0 || value > limit) out << "(FAIL)";
+  };
+  for (size_t i = 0; i < limits.size(); ++i) field(names[i], sample.speeds.values[i], limits[i]);
+  field("gripper_per_s", sample.gripper_speed, 0.02);
+  return out.str();
+}
+const char* feedbackIssue(const MotionSample& sample, uint64_t epoch, int64_t now,
+                          int64_t max_age_ns = feedback_timeout_ns) {
+  if (!sample.valid) return "invalid feedback";
+  if (sample.activation_epoch != epoch) return "feedback from another activation";
+  if (sample.received_ns <= 0) return "missing feedback receipt";
+  if (now < sample.received_ns) return "future feedback receipt";
+  if (now - sample.received_ns > max_age_ns) return "stale feedback";
+  return nullptr;
+}
+const char* stateName(uint8_t state) {
+  switch (state) {
+    case MotionStatus::INACTIVE: return "INACTIVE";
+    case MotionStatus::INITIALIZING: return "INITIALIZING";
+    case MotionStatus::IDLE: return "IDLE";
+    case MotionStatus::EXECUTING: return "EXECUTING";
+    case MotionStatus::SETTLING: return "SETTLING";
+    case MotionStatus::STOPPING: return "STOPPING";
+    case MotionStatus::PAUSED: return "PAUSED";
+    case MotionStatus::FAULT: return "FAULT";
+    default: return "UNKNOWN";
+  }
+}
 bool validPose(const geometry_msgs::msg::Pose& p) {
   const double v[] = {p.position.x, p.position.y, p.position.z,
                      p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w};
@@ -53,8 +92,9 @@ MotionActionServer::MotionActionServer(rclcpp_lifecycle::LifecycleNode::SharedPt
     configured.emplace(name, value);
     return value;
   };
+  auto& limits = runtime_->samples.settle_limits;
   for (size_t i = 0; i < names.size(); ++i)
-    settle_limits_[i] = read_limit(names[i], settle_limits_[i]);
+    limits[i] = read_limit(names[i], limits[i]);
   settling_parameters_callback_ = node_->add_on_set_parameters_callback(
       [configured](const std::vector<rclcpp::Parameter>& parameters) {
         rcl_interfaces::msg::SetParametersResult result; result.successful = true;
@@ -192,12 +232,14 @@ std::string MotionActionServer::streamDiagnostics(int64_t now) const {
   return out.str();
 }
 void MotionActionServer::streamEnable(bool enable, std_srvs::srv::SetBool::Response& response) {
-  if (enable && !runtime_->stream_mode) {
-    response.message = "reference_input.mode is not pose_stream";
-    return;
-  }
+  // Each server owns a dedicated I/O thread. Keep the throttle local to that
+  // thread, separate from every other controller and from the RT loop.
+  static thread_local std::string_view warned_reason;
+  static thread_local int64_t warned_ns = 0;
+  const bool stream_mode = runtime_->stream_mode.load();
   const auto sample = runtime_->samples.read();
   if (!enable) {
+    warned_reason = {};
     // Disable is a mode-independent stop request. Entry can fail while the
     // shared controller is still on a finite-motion profile; recovery must
     // confirm its hold before handing control back. This never clears faults.
@@ -206,48 +248,101 @@ void MotionActionServer::streamEnable(bool enable, std_srvs::srv::SetBool::Respo
     if (!runtime_->active) {
       const auto epoch = runtime_->activation_epoch.load();
       response.success = epoch == 0 || runtime_->stopped_epoch.load() == epoch;
-    } else if (!stream_disable_pending_) {
-      stream_disable_pending_ = true;
-      stop(MotionStatus::CANCELED, "Pose stream disabled; confirming stop");
-    } else if (!stopping_ && !runtime_->stopRequested() && fresh(sample) && belowSettleLimits(sample, settle_limits_)) {
-      response.success = true;
-      stream_disable_pending_ = false;
+      if (response.success && stopping_) updateStop(sample, motionSteadyNs());
+      response.message = response.success ? "Inactive, lifecycle hold confirmed" :
+                                            "Inactive, lifecycle hold not confirmed";
+      return;
     }
-    if (response.success) stream_disable_pending_ = false;
-    response.message = response.success ? "Pose stream gated and stop confirmed" : "Waiting for pose stream stop confirmation";
+    // Attach to an existing timeout hold. Do not release and reset the MPC
+    // between the Action result and the BT's independent standstill check.
+    stream_disable_pending_ = true;
+    if (!stopping_) stop(MotionStatus::CANCELED, "Pose stream disabled; confirming stop");
+    // A delayed BT request may need a new token after standalone release.
+    // Still require healthy feedback and keep the hold through handoff.
+    if (!stream_mode && last_timeout_epoch_ && last_timeout_epoch_ == activation_epoch_)
+      deadline_hold_ = true;
+    const auto now = motionSteadyNs();
+    updateStop(sample, now);
+    if (stopping_ && !handle_ && quiet_ns_ >= quiet_window_ns &&
+        runtime_->active && runtime_->activation_epoch.load() == activation_epoch_) {
+      if (deadline_hold_ && !stream_mode) handoff_epoch_.store(activation_epoch_, std::memory_order_release);
+      response.success = true;
+      response.message = "Pose stream gated and measured stop confirmed";
+      RCLCPP_INFO(node_->get_logger(), "%s: %s", response.message.c_str(), stopDetail(sample, now).c_str());
+      releaseStop();
+    } else {
+      response.message = "Waiting for pose stream stop confirmation: " + stopDetail(sample, now);
+    }
     return;
   }
-  response.message = "Waiting for current policy and fresh near-current pose stream target";
-  if (!runtime_->active || stopping_ || runtime_->stopRequested() || stream_disable_pending_ ||
-      !fresh(sample) || sample.state != MotionStatus::IDLE ||
-      stream_epoch_ != runtime_->activation_epoch.load() || stream_target_received_ <= 0 ||
-      motionSteadyNs() - stream_target_received_ > runtime_->stream_timeout_ns) return;
+  // Report the first failed gate and the same snapshots used for admission.
+  // Target callbacks stay silent, including while a client is retrying enable.
+  const bool active = runtime_->active.load();
+  const bool stop_requested = runtime_->stopRequested();
+  const auto feedback_now = motionSteadyNs();
+  const char* feedback_issue = feedbackIssue(sample, runtime_->activation_epoch.load(), feedback_now);
+  // Validate the cached target against the activation again after checking feedback.
+  const auto epoch = runtime_->activation_epoch.load();
+  const auto now = motionSteadyNs();
+  const auto target_age = now - stream_target_received_;
+  const bool comparable = !feedback_issue && stream_target_received_ > 0 && stream_epoch_ == epoch;
   const auto& p = stream_target_.pose;
-  const double translation = (Eigen::Vector3d(sample.pose[0], sample.pose[1], sample.pose[2]) -
-      Eigen::Vector3d(p.position.x, p.position.y, p.position.z)).norm();
-  const double rotation = Eigen::Quaterniond(sample.pose[6], sample.pose[3], sample.pose[4], sample.pose[5])
-      .angularDistance(Eigen::Quaterniond(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z));
-  if (!runtime_->stream_enabled.load() &&
-      (translation > stream_start_translation_ || rotation > stream_start_rotation_)) return;
-  if (!reference_->acceptStreamingPose(stream_target_)) return;
+  const double translation = comparable ? (Eigen::Vector3d(sample.pose[0], sample.pose[1], sample.pose[2]) -
+      Eigen::Vector3d(p.position.x, p.position.y, p.position.z)).norm() : std::numeric_limits<double>::infinity();
+  const double rotation = comparable ? Eigen::Quaterniond(sample.pose[6], sample.pose[3], sample.pose[4], sample.pose[5])
+      .angularDistance(Eigen::Quaterniond(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z))
+      : std::numeric_limits<double>::infinity();
+  const auto reject = [&](const char* reason) {
+    std::ostringstream out;
+    out << "Pose stream enable rejected: " << reason
+        << "; state=" << stateName(sample.state) << " reason=" << sample.reason
+        << " active=" << active << " stopping=" << stopping_ << " stop_requested=" << stop_requested
+        << " disable_pending=" << stream_disable_pending_ << " epoch=" << epoch
+        << " feedback_epoch=" << sample.activation_epoch << " feedback_valid=" << sample.valid
+        << " feedback_age_s=" << (sample.received_ns > 0 ? (feedback_now - sample.received_ns) * 1e-9 : -1.)
+        << " feedback_limit_s=" << feedback_timeout_ns * 1e-9
+        << " target_epoch=" << stream_epoch_
+        << " target_age_s=" << (stream_target_received_ > 0 ? target_age * 1e-9 : -1.)
+        << " target_limit_s=" << runtime_->stream_timeout_ns * 1e-9
+        << " message_limit_s=" << stream_max_age_;
+    if (comparable) out << " translation_m=" << translation << " rotation_rad=" << rotation;
+    else out << " pose_error=unavailable";
+    out << " translation_limit_m=" << stream_start_translation_ << " rotation_limit_rad=" << stream_start_rotation_
+        << streamDiagnostics(now);
+    response.message = out.str();
+    const int64_t interval = warned_reason == reason ? 1000000000 : 250000000;
+    if (warned_reason.empty() || now - warned_ns >= interval) {
+      warned_reason = reason;  // All rejection reasons are string literals.
+      warned_ns = now;
+      RCLCPP_WARN(node_->get_logger(), "%s", response.message.c_str());
+    }
+  };
+  if (!stream_mode) return reject("reference_input.mode is not pose_stream");
+  if (!active) return reject("controller inactive");
+  if (stopping_) return reject("stop in progress");
+  if (stop_requested) return reject("stop requested");
+  if (feedback_issue) return reject(feedback_issue);
+  if (sample.state != MotionStatus::IDLE) return reject("controller not IDLE");
+  if (stream_target_received_ <= 0) return reject("no accepted target");
+  if (stream_epoch_ != epoch) return reject("target from another activation");
+  if (target_age > runtime_->stream_timeout_ns) return reject("stale target");
+  if (!runtime_->stream_enabled.load()) {
+    if (translation > stream_start_translation_) return reject("start translation exceeds limit");
+    if (rotation > stream_start_rotation_) return reject("start rotation exceeds limit");
+  }
+  if (!reference_->acceptStreamingPose(stream_target_)) return reject("reference rejected target");
   runtime_->stream_received_ns.store(stream_target_received_);
   runtime_->stream_enabled.store(true);
+  warned_reason = {};
   response.success = true;
   response.message = "Pose stream tracking enabled";
+  RCLCPP_INFO(node_->get_logger(), "%s: epoch=%lu target_age_s=%.6f translation_m=%.6f rotation_rad=%.6f",
+      response.message.c_str(), static_cast<unsigned long>(epoch), target_age * 1e-9, translation, rotation);
 }
 
 bool MotionActionServer::fresh(const MotionSample& sample) const {
-  const auto age = motionSteadyNs() - sample.received_ns;
-  return sample.valid && sample.activation_epoch == runtime_->activation_epoch.load() &&
-      sample.received_ns > 0 && age >= 0 && age <= 200000000;
-}
-bool MotionActionServer::belowSettleLimits(const MotionSample& sample, const SpeedLimits& limits) const {
-  if (!sample.speeds.valid) return false;
-  if (!std::isfinite(sample.gripper_speed) || sample.gripper_speed < 0 || sample.gripper_speed > 0.02) return false;
-  for (size_t i = 0; i < limits.size(); ++i)
-    if (!std::isfinite(sample.speeds.values[i]) || sample.speeds.values[i] < 0 ||
-        sample.speeds.values[i] > limits[i]) return false;
-  return true;
+  const auto now = motionSteadyNs();
+  return feedbackIssue(sample, runtime_->activation_epoch.load(), now) == nullptr;
 }
 geometry_msgs::msg::PoseStamped MotionActionServer::actual(const MotionSample& s) const {
   geometry_msgs::msg::PoseStamped p;
@@ -265,7 +360,8 @@ rclcpp_action::GoalResponse MotionActionServer::goal(
     return rclcpp_action::GoalResponse::REJECT;
   };
   if (runtime_->stream_mode) return reject("pose stream instance does not accept finite Actions");
-  if (reserved_ || handle_ || runtime_->stopRequested()) return reject("another motion owns the controller");
+  if (reserved_ || handle_ || stopping_ || runtime_->stopRequested() ||
+      holdingForHandoff(runtime_->activation_epoch.load())) return reject("another motion owns the controller");
   const auto sample = runtime_->samples.read();
   if (!runtime_->active || sample.state != MotionStatus::IDLE || !fresh(sample))
     return reject("controller is inactive, stopping, initializing, faulted or has stale feedback");
@@ -310,14 +406,17 @@ rclcpp_action::GoalResponse MotionActionServer::goal(
 void MotionActionServer::accepted(std::shared_ptr<Handle> handle) {
   handle_ = std::move(handle);
   activation_epoch_ = runtime_->activation_epoch.load();
+  last_timeout_epoch_ = 0;
   stopping_ = false;
   started_ns_ = motionSteadyNs();
   settled_ns_ = 0;
+  last_arrival_failure_.clear();
+  last_arrival_failure_ns_ = 0;
   reason_ = MotionStatus::NONE;
   message_ = "Executing";
   position_error_ = orientation_error_ = std::numeric_limits<double>::infinity();
   base_errors_ = {0, 0};
-  arrival_limits_ = settle_limits_;
+  arrival_limits_ = runtime_->samples.settle_limits;
   const auto& limits = handle_->get_goal()->arrival_speed_limits;
   for (size_t i = 0; i < limits.size(); ++i) if (limits[i] > 0.) arrival_limits_[i] = limits[i];
   const auto sample = runtime_->samples.read();
@@ -350,10 +449,12 @@ void MotionActionServer::stop(uint16_t reason, const std::string& message) {
   stream_target_received_ = 0;
   if (stopping_) return;
   if (!handle_) activation_epoch_ = runtime_->activation_epoch.load();
+  deadline_hold_ = handle_ && reason == MotionStatus::TIMED_OUT;
+  quiet_ns_ = last_stop_error_ns_ = 0;
   stopping_ = true;
   reason_ = reason;
   message_ = message;
-  stopped_ns_ = motionSteadyNs();
+  last_hold_ack_ns_ = stopped_ns_ = motionSteadyNs();
   stop_token_ = runtime_->stop_request.fetch_add(1) + 1;
   // The control loop is the sole TargetSession writer: it closes admission on
   // its next cycle, holds output, then resets the reference before reopening.
@@ -371,17 +472,77 @@ void MotionActionServer::finish(bool success, const MotionSample& sample) {
   result->base_position_error = base_errors_[0];
   result->base_yaw_error = base_errors_[1];
   reference_->releaseMotion();
-  if (stopping_) runtime_->stop_release.store(stop_token_);
   if (handle_->is_canceling()) handle_->canceled(result);
   else if (success) handle_->succeed(result);
   else handle_->abort(result);
   RCLCPP_INFO(node_->get_logger(), "Motion finished: %s", result->message.c_str());
   handle_.reset();
-  reserved_ = stopping_ = false;
+  reserved_ = false;
+}
+void MotionActionServer::releaseStop() {
+  runtime_->stop_release.store(stop_token_);
+  stopping_ = stream_disable_pending_ = deadline_hold_ = false;
+  quiet_ns_ = 0;
+}
+
+void MotionActionServer::updateStop(const MotionSample& sample, int64_t now) {
+  const bool retired = activation_epoch_ && runtime_->stopped_epoch.load() == activation_epoch_;
+  const bool held = sample.activation_epoch == activation_epoch_ &&
+      sample.stop_ack == stop_token_ && sample.received_ns >= stopped_ns_;
+  if (held) last_hold_ack_ns_ = sample.received_ns;
+  if (retired || held) {
+    if (handle_) {
+      finish(false, sample);
+      if (deadline_hold_) {
+        last_timeout_epoch_ = activation_epoch_;
+        timeout_result_ns_ = motionSteadyNs();
+      }
+    }
+    // A regular cancel or standalone ~/stop keeps its ACK-only contract.
+    if (retired || (!deadline_hold_ && !stream_disable_pending_)) {
+      releaseStop();
+      return;
+    }
+  }
+  const auto quiet_start = runtime_->samples.quietSince();
+  if (!held || !runtime_->active || !quiet_start || quiet_start > sample.received_ns ||
+      feedbackIssue(sample, runtime_->activation_epoch.load(), now, MotionSamples::max_gap_ns) ||
+      (deadline_hold_ && sample.reason != MotionStatus::NONE) ||
+      !sample.belowSettleLimits(runtime_->samples.settle_limits)) {
+    quiet_ns_ = 0;
+    return;
+  }
+  // The RT writer tracks interruptions, even between two service polls.
+  quiet_ns_ = sample.received_ns - quiet_start;
+  // Other finite-action clients may never ask for a controller handoff.
+  // Keep holding through the BT response interval, then release only at rest.
+  if (!stream_disable_pending_ && quiet_ns_ >= quiet_window_ns &&
+      now - timeout_result_ns_ >= 400000000) releaseStop();
+}
+
+std::string MotionActionServer::stopDetail(const MotionSample& sample, int64_t now) const {
+  std::ostringstream out;
+  const auto issue = feedbackIssue(sample, activation_epoch_, now, MotionSamples::max_gap_ns);
+  out << "epoch=" << activation_epoch_ << " feedback_epoch=" << sample.activation_epoch
+      << " hold_ack=" << sample.stop_ack << '/' << stop_token_
+      << " feedback=" << (issue ? issue : "fresh")
+      << " age_ms=" << (sample.received_ns ? (now - sample.received_ns) * 1e-6 : -1.)
+      << " state=" << stateName(sample.state) << " reason=" << sample.reason
+      << " quiet_ms=" << quiet_ns_ * 1e-6 << '/' << quiet_window_ns * 1e-6
+      << " elapsed_ms=" << (now - stopped_ns_) * 1e-6 << ' '
+      << speedDetail(sample, runtime_->samples.settle_limits);
+  return out.str();
 }
 void MotionActionServer::tick() {
   auto sample = runtime_->samples.read();
+  // Activation can complete while this callback is already running. Read
+  // its timestamp before sampling the clock, or an old sample may be marked
+  // FAULT on the very first tick because the computed age was negative.
+  const bool active = runtime_->active.load();
+  const auto epoch = runtime_->activation_epoch.load();
+  const auto activated_ns = runtime_->activated_ns.load();
   const auto now = motionSteadyNs();
+  const auto issue = feedbackIssue(sample, epoch, now);
   if (runtime_->stream_mode && runtime_->stream_enabled.load() &&
       (!runtime_->active || !fresh(sample) || sample.state == MotionStatus::FAULT ||
        stream_epoch_ != runtime_->activation_epoch.load())) {
@@ -391,21 +552,32 @@ void MotionActionServer::tick() {
   status.header.stamp = node_->now();
   status.header.frame_id = reference_->referenceFrame();
   status.actual = actual(sample);
-  status.feedback_valid = fresh(sample);
-  status.state = runtime_->active ? sample.state : MotionStatus::INACTIVE;
-  status.reason = runtime_->active ? sample.reason : MotionStatus::CONTROLLER_INACTIVE;
-  if (runtime_->active && !fresh(sample)) {
+  status.feedback_valid = !issue;
+  status.state = active ? sample.state : MotionStatus::INACTIVE;
+  status.reason = active ? sample.reason : MotionStatus::CONTROLLER_INACTIVE;
+  if (active && issue) {
     // A retired epoch is not this activation's feedback. Allow only the same
     // 200 ms freshness budget to receive its first RT sample; admission stays
     // closed. Invalid feedback from the current epoch remains an immediate fault.
-    const auto since_activation = now - runtime_->activated_ns.load();
-    const bool awaiting_first = sample.activation_epoch != runtime_->activation_epoch.load() &&
-        since_activation >= 0 && since_activation <= 200000000;
+    const auto since_activation = now - activated_ns;
+    const bool awaiting_first = sample.activation_epoch != epoch &&
+        since_activation >= 0 && since_activation <= feedback_timeout_ns;
     status.state = awaiting_first ? MotionStatus::INITIALIZING : MotionStatus::FAULT;
     status.reason = awaiting_first ? MotionStatus::NONE : MotionStatus::FEEDBACK_UNAVAILABLE;
   }
   status.message = status.state == MotionStatus::INITIALIZING && status.reason == MotionStatus::NONE ?
       "Initializing reference and waiting for a valid MPC policy" : reasonText(status.reason);
+  if (status.state == MotionStatus::STOPPING && status.reason == MotionStatus::NONE && holdingForHandoff(epoch))
+    status.message = "Holding for controller handoff";
+  if (issue && status.reason == MotionStatus::FEEDBACK_UNAVAILABLE) {
+    std::ostringstream detail;
+    detail << status.message << ": " << issue << " epoch=" << epoch
+           << " feedback_epoch=" << sample.activation_epoch
+           << " active_ms=" << (now - activated_ns) * 1e-6
+           << " age_ms=" << (sample.received_ns ? (now - sample.received_ns) * 1e-6 : -1.)
+           << " limit_ms=" << feedback_timeout_ns * 1e-6;
+    status.message = detail.str();
+  }
   if (runtime_->stream_enabled.load() && status.state == MotionStatus::IDLE)
     status.message += streamDiagnostics(now);
   if (handle_) {
@@ -421,8 +593,6 @@ void MotionActionServer::tick() {
     }
     else if (!stopping_ && !reference_->motionSessionValid())
       stop(MotionStatus::REFERENCE_FAILED, "Reference session changed; old motion cannot resume");
-    if ((now - started_ns_) * 1e-9 >= timeout_seconds_) stop(MotionStatus::TIMED_OUT, "Motion deadline exceeded");
-
     if (fresh(sample)) {
       base_errors_ = reference_->wholeBodyErrors(
           Eigen::Map<const Eigen::VectorXd>(sample.whole_body_state.data(), sample.whole_body_size));
@@ -438,49 +608,99 @@ void MotionActionServer::tick() {
       Eigen::Vector3d axis(g.arrival_axis.x, g.arrival_axis.y, g.arrival_axis.z);
       if (axis.squaredNorm() > 0.) axis.normalize();
       const double axial = axis.dot(error);
-      const bool position_reached = axis.squaredNorm() > 0. ?
-          ((error - axial*axis).norm() <= g.position_tolerance &&
-           axial >= -g.axial_tolerance_negative && axial <= g.axial_tolerance_positive) :
-          position_error_ <= g.position_tolerance;
-      const bool at_target = sample.reference_time >= end_time_ && position_reached &&
-          orientation_error_ <= g.orientation_tolerance &&
-          (g.base_position_weight == 0 || base_errors_[0] <= g.base_position_tolerance) &&
-          (g.base_yaw_weight == 0 || base_errors_[1] <= g.base_yaw_tolerance);
+      const bool directional = axis.squaredNorm() > 0.;
+      const double radial = directional ? (error - axial*axis).norm() : position_error_;
+      const bool position_reached = radial <= g.position_tolerance;
+      const bool axial_reached = !directional ||
+          (axial >= -g.axial_tolerance_negative && axial <= g.axial_tolerance_positive);
+      const bool reference_done = sample.reference_time >= end_time_;
+      const bool orientation_reached = orientation_error_ <= g.orientation_tolerance;
+      const bool base_reached = g.base_position_weight == 0 || base_errors_[0] <= g.base_position_tolerance;
+      const bool yaw_reached = g.base_yaw_weight == 0 || base_errors_[1] <= g.base_yaw_tolerance;
+      const bool at_target = reference_done && position_reached && axial_reached &&
+          orientation_reached && base_reached && yaw_reached;
       const bool gripper_arrived = reference_->gripperAtTarget(
           Eigen::Map<const Eigen::VectorXd>(sample.whole_body_state.data(), sample.whole_body_size), sample.gripper_speed);
-      const bool arrived = at_target && belowSettleLimits(sample, arrival_limits_) && gripper_arrived;
+      const bool slow = sample.belowSettleLimits(arrival_limits_);
+      const bool arrived = at_target && slow && gripper_arrived;
+      const double elapsed = (now - started_ns_) * 1e-9;
+      const bool deadline = elapsed >= timeout_seconds_;
+      const auto details = [&] {
+        std::ostringstream out;
+        out << "not_met=[";
+        if (!reference_done) out << " reference_time";
+        if (!position_reached) out << " position";
+        if (!axial_reached) out << " axial";
+        if (!orientation_reached) out << " orientation";
+        if (!base_reached) out << " base_position";
+        if (!yaw_reached) out << " base_yaw";
+        if (!gripper_arrived) out << " gripper";
+        if (!slow) out << " speed";
+        if (!settled_ns_ || (sample.received_ns - settled_ns_) * 1e-9 < g.settle_time)
+          out << " settle_time";
+        else if (deadline && arrived)
+          out << " deadline";
+        out << " ] ref_s_to_end=" << end_time_ - sample.reference_time
+            << (directional ? " radial_m=" : " position_m=") << radial << '/' << g.position_tolerance
+            << " orientation_rad=" << orientation_error_ << '/' << g.orientation_tolerance;
+        if (directional) out << " axial_m=" << axial << " range=[" << -g.axial_tolerance_negative
+                             << ',' << g.axial_tolerance_positive << ']';
+        if (g.base_position_weight) out << " base_m=" << base_errors_[0] << '/' << g.base_position_tolerance;
+        if (g.base_yaw_weight) out << " base_yaw_rad=" << base_errors_[1] << '/' << g.base_yaw_tolerance;
+        out << " gripper_arrived=" << gripper_arrived << ' ' << speedDetail(sample, arrival_limits_);
+        return out.str();
+      };
+      if (!arrived && !deadline) {
+        last_arrival_failure_ = details();
+        last_arrival_failure_ns_ = sample.received_ns;
+      }
       if (!arrived) settled_ns_ = 0;
       else if (!settled_ns_) settled_ns_ = sample.received_ns;
       status.state = at_target ? MotionStatus::SETTLING : MotionStatus::EXECUTING;
       status.message = arrived ? "Waiting for stable measured arrival and low whole-body speed" : "Executing";
-      if (at_target && !arrived) {
-        std::ostringstream detail;
-        detail << "TCP/base at target; waiting for gripper/low measured speeds [TCP m/s, TCP rad/s, joint rad/s, base m/s, base rad/s]:";
-        for (double speed : sample.speeds.values) detail << ' ' << speed;
-        detail << " valid=" << sample.speeds.valid << " gripper_arrived=" << gripper_arrived
-               << " gripper_speed=" << sample.gripper_speed;
-        status.message = detail.str();
+      if (at_target && !arrived && !deadline)
+        status.message = "TCP/base at target; waiting for gripper/low measured speeds: " + last_arrival_failure_;
+      if (deadline) {
+        // Capture the decision sample before hold feedback changes the final pose.
+        std::ostringstream out;
+        out << "Motion deadline exceeded: elapsed_s=" << elapsed << '/' << timeout_seconds_
+            << " settled_s=" << (settled_ns_ ? (sample.received_ns - settled_ns_) * 1e-9 : 0.)
+            << '/' << g.settle_time << ' ' << details();
+        if (arrived && last_arrival_failure_ns_)
+          out << " last_interruption_age_s=" << (now - last_arrival_failure_ns_) * 1e-9
+              << " previous_" << last_arrival_failure_;
+        stop(MotionStatus::TIMED_OUT, out.str());
+      } else if (settled_ns_ && (sample.received_ns - settled_ns_) * 1e-9 >= g.settle_time) {
+        finish(true, sample);
       }
-      if (settled_ns_ && (sample.received_ns - settled_ns_) * 1e-9 >= g.settle_time) finish(true, sample);
     }
   }
   // Shared stop confirmation for finite Actions AND continuous topic commands.
   // A stop never clears a fault and never releases inputs before a hold write.
   if (stopping_) {
+    const auto live_reason = status.reason;
     status.state = MotionStatus::STOPPING;
     status.reason = reason_;
     status.message = message_;
-    const bool lifecycle_stopped = activation_epoch_ != 0 &&
-        runtime_->stopped_epoch.load() == activation_epoch_;
-    if (lifecycle_stopped || (sample.stop_ack >= stop_token_ && sample.received_ns >= stopped_ns_)) {
-      if (handle_) finish(false, sample);
-      else {
-        runtime_->stop_release.store(stop_token_);
-        stopping_ = false;
-      }
-    } else if (now - stopped_ns_ > 2000000000LL) {
+    updateStop(sample, now);
+    if (stopping_ && now - last_hold_ack_ns_ > 2000000000LL) {
       status.reason = MotionStatus::STOP_UNCONFIRMED;
-      status.message = "Waiting for control-loop stop acknowledgement; inputs remain blocked";
+      status.message = "Waiting for control-loop stop acknowledgement; inputs remain blocked: " +
+          stopDetail(sample, now);
+      if (now - last_stop_error_ns_ >= 1000000000) {
+        RCLCPP_ERROR(node_->get_logger(), "%s", status.message.c_str());
+        last_stop_error_ns_ = now;
+      }
+    } else if (stopping_ && sample.stop_ack == stop_token_) {
+      status.message = "Holding for measured standstill: " + stopDetail(sample, now);
+    }
+    // Keep the original Action result, but report current faults during the
+    // hold. A missing stop acknowledgement still has its own deadline.
+    if (stopping_ && active && epoch == activation_epoch_ &&
+        live_reason != MotionStatus::NONE && status.reason != MotionStatus::STOP_UNCONFIRMED) {
+      status.state = MotionStatus::FAULT;
+      status.reason = live_reason;
+      status.message = std::string(reasonText(live_reason)) + ": " + stopDetail(sample, now);
     }
   }
   if (handle_) {

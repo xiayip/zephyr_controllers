@@ -23,6 +23,11 @@ public:
   ~MotionActionServer();
   // The profile coordinator shares ownership admission with motion/stream I/O.
   rclcpp::CallbackGroup::SharedPtr callbackGroup() const { return io_group_; }
+  // A confirmed finite timeout handoff must not restart the solver in the
+  // interval between the service reply and controller-manager deactivation.
+  bool holdingForHandoff(uint64_t epoch) const noexcept {
+    return epoch != 0 && handoff_epoch_.load(std::memory_order_acquire) == epoch;
+  }
   TimedMotion timedMotion() const;
   void shutdown();
 private:
@@ -34,11 +39,12 @@ private:
   void streamEnable(bool enable, std_srvs::srv::SetBool::Response&);
   std::string streamDiagnostics(int64_t now) const;
   void stop(uint16_t reason, const std::string& message);
+  void updateStop(const MotionSample&, int64_t now);
+  void releaseStop();
+  std::string stopDetail(const MotionSample&, int64_t now) const;
   void finish(bool success, const MotionSample& sample);
   geometry_msgs::msg::PoseStamped actual(const MotionSample&) const;
   bool fresh(const MotionSample&) const;
-  using SpeedLimits = std::array<double, MotionSpeeds::Count>;
-  bool belowSettleLimits(const MotionSample&, const SpeedLimits&) const;
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
   std::shared_ptr<TcpReferenceManager> reference_;
   std::shared_ptr<MotionRuntime> runtime_;
@@ -61,9 +67,16 @@ private:
   double stream_message_age_{0};
   const char* stream_decision_{"no message"};
   bool stream_disable_pending_{false};
+  bool deadline_hold_{false};
+  int64_t last_hold_ack_ns_{0};
+  uint64_t last_timeout_epoch_{0};
+  int64_t timeout_result_ns_{0};
+  std::atomic<uint64_t> handoff_epoch_{0};
+  int64_t quiet_ns_{0}, last_stop_error_ns_{0};
+  std::string last_arrival_failure_;
+  int64_t last_arrival_failure_ns_{0};
   double stream_max_age_{0.1}, stream_start_translation_{0.01}, stream_start_rotation_{0.05};
-  SpeedLimits settle_limits_{0.005, 0.03, 0.03, 0.01, 0.03};
-  SpeedLimits arrival_limits_{};
+  MotionSample::SpeedLimits arrival_limits_{};
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr settling_parameters_callback_;
   struct Commit {
     std::shared_ptr<const Action::Goal> goal;

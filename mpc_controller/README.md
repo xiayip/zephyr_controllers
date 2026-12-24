@@ -919,6 +919,25 @@ MPC 的状态输入、控制指令、几何误差或速度阈值，也不使用�
 这是有采样/窗口延迟的任务到位判据，不是安全认证的静止检测，也不要求底盘与机械臂
 在同一毫秒停止。取消/故障的“保持输出已确认”语义不变，不能将其等同于物理停稳。
 
+有限动作超时会在发出停止请求前记录判定样本。日志中的 `not_met` 列出未通过项，
+速度以实测值/限值输出并标出 `(FAIL)`。位姿、参考结束时间、稳定时长和启用的底盘或
+轴向容差也一并记录。截止时已合格但稳定时间不足时，`previous_not_met` 给出上一次
+未达标的项目和当时的实测值。停止后的 Action 最终位姿可能与这个判定样本不同。
+
+超时后先写保持，控制循环确认写入才返回 Action 失败。Sleep 发起的停用请求复用该
+保持令牌，等待本次激活的有效反馈连续 100 ms 满足默认低速条件，并在成功回复后
+保持到控制器交接。重复轮询同一帧不能增加累计时间，速度无效、超限、保持回执缺失
+或采样中断均由控制循环逐帧检查并重新计时。停稳确认只接受最近 100 ms 内的反馈。
+动作结果保留原始超时原因。若保持期间反馈失效或控制器锁存了碰撞、求解等故障，
+`motion_status` 发布 `FAULT` 和当前故障原因，继续阻止超时交接。
+停用服务返回令牌、反馈年龄、速度和累计停稳时间，BT 限频记录等待原因。
+连续 2 秒未收到匹配的保持回执时报告 `STOP_UNCONFIRMED`。等待接管期间状态为 `STOPPING`。
+未请求交接的有限动作在超时结果返回至少 400 ms 且停稳后可自行释放令牌。
+若交接请求在释放后才到达，且本次激活内尚未接受新动作，则重新申请保持令牌，
+重新确认无故障和低速，成功后保持至控制器交接。普通
+`~/stop` 与取消仍保留原有语义。停止确认不清故障，也不代替切换后的
+`~/can_reconfigure` 或 Sleep 的六轴到位检查。
+
 2026-11-18 完整 Z2 GenericSystem mock 验证：同一条 TCP +X 25 cm、+Z 6 cm 的
 六点连续路径，以参考峰值 0.025 / 0.05 m/s 各往返一次，4 次 Action 均成功。
 底盘与机械臂存在同时运动区间，底盘每程约移动 22 cm；TCP 同时间参考误差 RMS
@@ -1123,11 +1142,21 @@ existing synchronization with the solver. The executor is joined before its
 callbacks and endpoints are destroyed.
 
 - Enable succeeds only with a fresh current-activation policy/feedback and a fresh
-  target near the measured pose. `stream.start_translation` defaults to 0.01 m;
+  target near the measured pose. `stream.start_translation` defaults to 0.01 m.
   `stream.start_rotation` defaults to 0.05 rad. Source session checks remain external.
+- A rejected enable returns the first blocking condition in `SetBool.message`, along
+  with controller state, activation numbers, feedback and target receipt ages,
+  limits and the most recent live target decision. The target age measures time
+  since a valid target was cached. The message age is checked at intake against
+  the ROS stamp. A receipt age of -1 means no receipt was recorded. Position and
+  rotation errors are reported only for a current-activation target with fresh
+  feedback. The first failure logs at WARN, with repeats limited to once per
+  second for the same condition or every 250 ms for a changed condition.
+  Successful enables log at INFO. High-rate target callbacks remain silent.
 - Disable closes the output gate immediately and requests a hold. It returns false
-  while awaiting control-loop acknowledgement and measured standstill; retry until
-  true before handing arm interfaces to another controller. An inactive instance
+  while awaiting control-loop acknowledgement and 100 ms of fresh, low-speed
+  feedback. Poll within the caller's deadline and require a positive reply
+  before handing arm interfaces to another controller. An inactive instance
   succeeds only after a confirmed lifecycle hold or if never activated.
 - `stream.command_timeout` defaults to 0.1 s and is checked in the control loop,
   independently of ROS callbacks. Expiry latches `TIMED_OUT`; new samples do not

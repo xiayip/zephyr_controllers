@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <mpc_controller/control/MotionActionServer.h>
 #include <ocs2_oc/synchronized_module/ReferenceManager.h>
+#include <cmath>
 #include <limits>
 #include <thread>
 #include <tf2_ros/static_transform_broadcaster.h>
@@ -151,12 +152,17 @@ TEST_F(MotionActionTest, ReactivationAwaitsCurrentEpochButNeverAdmitsOldFeedback
   pump(220ms,false);
   EXPECT_EQ(latest_status.state,MotionStatus::FAULT);
   EXPECT_EQ(latest_status.reason,MotionStatus::FEEDBACK_UNAVAILABLE);
+  for (const auto* field : {"feedback from another activation", "epoch=2", "feedback_epoch=1",
+                            "active_ms=", "age_ms=", "limit_ms=200"})
+    EXPECT_NE(latest_status.message.find(field),std::string::npos) << latest_status.message;
   pump(60ms);
   EXPECT_EQ(latest_status.state,MotionStatus::IDLE);
   EXPECT_TRUE(latest_status.feedback_valid);
   runtime->active=false; runtime->activate();
   sample.valid=false; pump(60ms);
   EXPECT_EQ(latest_status.state,MotionStatus::FAULT);
+  EXPECT_NE(latest_status.message.find("invalid feedback"),std::string::npos);
+  EXPECT_NE(latest_status.message.find("feedback_epoch=3"),std::string::npos);
 }
 
 TEST_F(MotionActionTest, TcpArrivalCannotCompleteBeforeRequestedBaseYawAndPosition) {
@@ -232,6 +238,10 @@ TEST_F(MotionActionTest, TimeoutStopsBeforeReturningFailure) {
   stopAck(); ASSERT_TRUE(wait(result));
   EXPECT_EQ(result.get().result->reason, MotionStatus::TIMED_OUT);
   EXPECT_EQ(result.get().code, rclcpp_action::ResultCode::ABORTED);
+  EXPECT_NE(result.get().result->message.find("reference_time"), std::string::npos);
+  EXPECT_TRUE(runtime->stopRequested());
+  pump(550ms);
+  EXPECT_FALSE(runtime->stopRequested());  // Standalone client, no handoff requested.
 }
 
 TEST_F(MotionActionTest, AutomaticDeadlineAcceptsLongReferenceAndStillRequiresActualArrival) {
@@ -490,13 +500,30 @@ namespace {
 class StreamMotionTest : public MotionActionTest {
 protected:
   bool streamMode() const override { return true; }
-  std_srvs::srv::SetBool::Response::SharedPtr enable(bool value) {
+  std_srvs::srv::SetBool::Response::SharedPtr enable(bool value, bool update_feedback = true) {
     auto c=node->create_client<std_srvs::srv::SetBool>(streamService());
     if (!c->wait_for_service(1s)) return {};
     auto request=std::make_shared<std_srvs::srv::SetBool::Request>(); request->data=value;
     auto f=c->async_send_request(request);
-    if (!wait(f)) return {};
+    if (update_feedback) {
+      if (!wait(f)) return {};
+    } else if (executor.spin_until_future_complete(f, 1s) != rclcpp::FutureReturnCode::SUCCESS) {
+      return {};
+    }
     return f.get();
+  }
+  void expectEnableRejected(const std::string& reason, bool update_feedback = true) {
+    const auto response = enable(true, update_feedback);
+    ASSERT_TRUE(response);
+    EXPECT_FALSE(response->success);
+    EXPECT_NE(response->message.find("Pose stream enable rejected: " + reason), std::string::npos)
+        << response->message;
+    for (const char* field : {"state=", "feedback_age_s=", "feedback_limit_s=0.2",
+                              "target_age_s=", "target_limit_s=0.1", "message_limit_s=0.1",
+                              "translation_limit_m=0.01", "rotation_limit_rad=0.05",
+                              "last live decision="}) {
+      EXPECT_NE(response->message.find(field), std::string::npos) << response->message;
+    }
   }
   void publishTarget(double z=0.3, double age=0) {
     auto pub=node->create_publisher<geometry_msgs::msg::PoseStamped>(streamTopic(),1);
@@ -509,15 +536,81 @@ protected:
 };
 }
 TEST_F(StreamMotionTest, RequiresFreshNearCurrentTargetAndPolicy) {
-  EXPECT_FALSE(enable(true)->success);
-  publishTarget(0.5); EXPECT_FALSE(enable(true)->success);
+  expectEnableRejected("no accepted target");
+  publishTarget(0.5); expectEnableRejected("start translation exceeds limit");
   publishTarget(0.3,1.0); EXPECT_FALSE(enable(true)->success);
   publishTarget();
   EXPECT_TRUE(enable(true)->success);
   EXPECT_TRUE(runtime->stream_enabled.load());
   EXPECT_GT(runtime->stream_received_ns.load(),0);
   sample.state=MotionStatus::INITIALIZING; refresh();
-  EXPECT_FALSE(enable(true)->success);
+  expectEnableRejected("controller not IDLE");
+}
+TEST_F(StreamMotionTest, EnableReportsFeedbackAndAdmissionFailuresWithoutArming) {
+  sample.valid = false; refresh();
+  expectEnableRejected("invalid feedback");
+  sample.valid = true; refresh();
+  ++runtime->stop_request;
+  expectEnableRejected("stop requested");
+  runtime->stop_release = runtime->stop_request.load();
+  sample.state = MotionStatus::INITIALIZING; refresh();
+  expectEnableRejected("controller not IDLE");
+  sample.state = MotionStatus::IDLE; refresh();
+  publishTarget(0.3, 1.);
+  const auto rejected = enable(true);
+  ASSERT_TRUE(rejected);
+  EXPECT_FALSE(rejected->success);
+  EXPECT_NE(rejected->message.find("last live decision=message age"), std::string::npos)
+      << rejected->message;
+  EXPECT_NE(rejected->message.find("pose_error=unavailable"), std::string::npos);
+  publishTarget();
+  pump(130ms);
+  expectEnableRejected("stale target");
+  reference->setAcceptingTargets(false);
+  publishTarget();
+  expectEnableRejected("reference rejected target");
+  runtime->active = false;
+  expectEnableRejected("controller inactive");
+  EXPECT_FALSE(runtime->stream_enabled.load());
+  EXPECT_EQ(runtime->stream_received_ns.load(), 0);
+}
+TEST_F(StreamMotionTest, EnableDistinguishesFeedbackClockAndActivationErrors) {
+  const auto check = [&](uint64_t epoch, int64_t received_ns, const char* reason) {
+    sample.activation_epoch = epoch;
+    sample.received_ns = received_ns;
+    ASSERT_TRUE(runtime->samples.tryWrite(sample));
+    // Do not let the normal fixture refresh replace this sample during the call.
+    expectEnableRejected(reason, false);
+    EXPECT_FALSE(runtime->stream_enabled.load());
+  };
+  const auto epoch = runtime->activation_epoch.load();
+  check(epoch - 1, motionSteadyNs(), "feedback from another activation");
+  check(epoch, 0, "missing feedback receipt");
+  check(epoch, motionSteadyNs() + 2000000000, "future feedback receipt");
+  check(epoch, motionSteadyNs() - 250000000, "stale feedback");
+}
+TEST_F(StreamMotionTest, EnableReportsMeasuredPoseMismatchAndAcceptsNewNearTarget) {
+  sample.pose[5] = std::sin(0.05);
+  sample.pose[6] = std::cos(0.05);
+  refresh();
+  publishTarget();
+  const auto rejected = enable(true);
+  ASSERT_TRUE(rejected);
+  EXPECT_FALSE(rejected->success);
+  for (const char* field : {"start rotation exceeds limit", "state=IDLE", "translation_m=0 ",
+                            "rotation_rad=0.1 ", "rotation_limit_rad=0.05"}) {
+    EXPECT_NE(rejected->message.find(field), std::string::npos) << rejected->message;
+  }
+  EXPECT_FALSE(runtime->stream_enabled.load());
+  sample.pose[5] = 0.;
+  sample.pose[6] = 1.;
+  refresh();
+  publishTarget();
+  const auto accepted = enable(true);
+  ASSERT_TRUE(accepted);
+  EXPECT_TRUE(accepted->success) << accepted->message;
+  EXPECT_EQ(accepted->message, "Pose stream tracking enabled");
+  EXPECT_TRUE(runtime->stream_enabled.load());
 }
 TEST_F(StreamMotionTest, ContinuousStampedInputDoesNotGenerateFourSecondPath) {
   publishTarget(); ASSERT_TRUE(enable(true)->success);
@@ -571,18 +664,26 @@ TEST_F(StreamMotionTest, DisableWaitsForHoldAndMeasuredStandstill) {
   EXPECT_FALSE(runtime->stream_enabled.load());
   EXPECT_TRUE(runtime->stopRequested());
   publishTarget(0.32);
-  EXPECT_FALSE(enable(true)->success);
+  expectEnableRejected("stop in progress");
   stopAck(); sample.speeds.values[MotionSpeeds::ArmJoint]=0.1; pump(80ms);
+  ASSERT_TRUE(runtime->stopRequested());
+  const auto pending = enable(false);
+  EXPECT_FALSE(pending->success);
+  EXPECT_NE(pending->message.find("joint_rad_s=0.1/0.03(FAIL)"), std::string::npos);
+  expectEnableRejected("stop in progress");
+  sample.speeds.values.fill(0); pump(20ms);
   EXPECT_FALSE(enable(false)->success);
-  sample.speeds.values.fill(0); sample.state=MotionStatus::IDLE; pump(20ms);
+  pump(180ms);
   EXPECT_TRUE(enable(false)->success);
+  EXPECT_FALSE(runtime->stopRequested());
+  sample.state=MotionStatus::IDLE; pump(20ms);
   EXPECT_FALSE(enable(true)->success); // pre-stop target cannot re-arm
 }
 TEST_F(StreamMotionTest, ActivationCannotReuseOldStream) {
   publishTarget(); ASSERT_TRUE(enable(true)->success);
   runtime->activate(); refresh();
   EXPECT_FALSE(runtime->stream_enabled.load());
-  EXPECT_FALSE(enable(true)->success);
+  expectEnableRejected("target from another activation");
 }
 
 TEST_F(StreamMotionTest, PublicTargetsCannotCompeteWithTheExclusiveStream) {
@@ -641,11 +742,22 @@ namespace {
 class StandardStreamDisableTest : public StreamMotionTest {
 protected:
   bool streamMode() const override { return false; }
+
+  void interruptQuietWindow() {
+    pump(150ms, false);  // Beyond the 100 ms quiet gap but within 200 ms general freshness.
+    const auto response = enable(false, false);
+    ASSERT_TRUE(response);
+    ASSERT_FALSE(response->success);
+    EXPECT_TRUE(runtime->stopRequested());
+    pump(20ms);
+    EXPECT_FALSE(enable(false)->success);
+    pump(180ms);
+  }
 };
 }
 TEST_F(StandardStreamDisableTest, DisableStopsReadyProfileWithoutClearingItsFault) {
   sample.state=MotionStatus::FAULT; sample.reason=MotionStatus::POLICY_FAILED; refresh();
-  EXPECT_FALSE(enable(true)->success);
+  expectEnableRejected("reference_input.mode is not pose_stream");
   EXPECT_FALSE(enable(false)->success);
   EXPECT_TRUE(runtime->stopRequested());
   stopAck(); pump(100ms);
@@ -653,7 +765,7 @@ TEST_F(StandardStreamDisableTest, DisableStopsReadyProfileWithoutClearingItsFaul
   EXPECT_FALSE(enable(false)->success);
   sample.valid=true; sample.speeds.values[MotionSpeeds::ArmJoint]=.1; pump(20ms);
   EXPECT_FALSE(enable(false)->success);
-  sample.speeds.values.fill(0); pump(20ms);
+  sample.speeds.values.fill(0); pump(200ms);
   EXPECT_TRUE(enable(false)->success);
   EXPECT_FALSE(runtime->stream_enabled.load());
   EXPECT_EQ(sample.reason,MotionStatus::POLICY_FAILED);
@@ -666,9 +778,201 @@ TEST_F(StandardStreamDisableTest, DisableCancelsFiniteMotionOnlyAfterStopAcknowl
   EXPECT_NE(result.wait_for(0ms),std::future_status::ready);
   stopAck(); pump(100ms);
   ASSERT_TRUE(wait(result)); EXPECT_EQ(result.get().code,rclcpp_action::ResultCode::ABORTED);
-  sample.state=MotionStatus::IDLE; pump(20ms);
+  pump(180ms);
   EXPECT_TRUE(enable(false)->success);
   EXPECT_FALSE(enable(true)->success); // Standard mode still cannot accept streaming commands.
+}
+TEST_F(StandardStreamDisableTest, DeadlineHoldSurvivesPendingConfirmationAndHandsOffOnceQuiet) {
+  auto g=goal(); g.timeout=.3;
+  auto h=send(g); ASSERT_TRUE(h); auto result=client->async_get_result(h);
+  sample.pose[2]=.31; sample.reference_time=100;
+  sample.speeds.values[MotionSpeeds::TcpLinear]=.009;
+  pump(385ms);
+  ASSERT_TRUE(runtime->stopRequested());
+  const auto token=runtime->stop_request.load();
+  stopAck(); ASSERT_TRUE(wait(result));
+  EXPECT_EQ(result.get().result->reason,MotionStatus::TIMED_OUT);
+  const auto& text=result.get().result->message;
+  for (auto key : {"not_met=[ speed settle_time", "tcp_m_s=0.009/0.005(FAIL)", "position_m=",
+                   "orientation_rad=", "joint_rad_s=", "settled_s=", "gripper_arrived="})
+    EXPECT_NE(text.find(key),std::string::npos) << text;
+  EXPECT_FALSE(enable(false)->success);
+  pump(500ms);
+  EXPECT_EQ(runtime->stop_request.load(),token);
+  EXPECT_TRUE(runtime->stopRequested());
+  EXPECT_FALSE(send(goal()));
+  sample.speeds.values.fill(0); pump(180ms);
+  EXPECT_TRUE(runtime->stopRequested()); // BT timed out, only an explicit recheck may release.
+  interruptQuietWindow();
+  auto confirmed=enable(false); ASSERT_TRUE(confirmed->success) << confirmed->message;
+  EXPECT_FALSE(runtime->stopRequested());
+  EXPECT_TRUE(server->holdingForHandoff(runtime->activation_epoch.load()));
+  sample.stop_ack = 0; pump(90ms);
+  EXPECT_EQ(latest_status.state, MotionStatus::STOPPING);
+  EXPECT_EQ(latest_status.message, "Holding for controller handoff");
+  sample.state=MotionStatus::IDLE; refresh();
+  EXPECT_FALSE(send(goal()));
+  runtime->active=false; runtime->stopped_epoch=runtime->activation_epoch.load();
+  EXPECT_TRUE(runtime->canReconfigure());
+  runtime->activate();
+  EXPECT_FALSE(server->holdingForHandoff(runtime->activation_epoch.load()));
+}
+
+TEST_F(StandardStreamDisableTest, DelayedHandoffAfterStandaloneReleaseRequiresNewHealthyHold) {
+  auto g = goal(); g.timeout = .25;
+  auto h = send(g); ASSERT_TRUE(h);
+  auto result = client->async_get_result(h);
+  pump(350ms);
+  ASSERT_TRUE(runtime->stopRequested());
+  const auto token = runtime->stop_request.load();
+  stopAck(); ASSERT_TRUE(wait(result));
+  ASSERT_EQ(result.get().result->reason, MotionStatus::TIMED_OUT);
+  pump(550ms);
+  ASSERT_FALSE(runtime->stopRequested());
+  sample.state = MotionStatus::IDLE; sample.stop_ack = 0; refresh();
+  ASSERT_FALSE(enable(false)->success);
+  EXPECT_GT(runtime->stop_request.load(), token);
+  stopAck(); sample.reason = MotionStatus::COLLISION_BLOCKED;
+  pump(170ms);
+  EXPECT_FALSE(enable(false)->success);
+  sample.reason = MotionStatus::NONE;
+  pump(180ms);
+  ASSERT_TRUE(enable(false)->success);
+  EXPECT_TRUE(server->holdingForHandoff(runtime->activation_epoch.load()));
+}
+
+TEST_F(StandardStreamDisableTest, DelayedHoldAckLeavesTimeForFirstHandoffRequest) {
+  auto g = goal(); g.timeout = .25;
+  auto h = send(g); ASSERT_TRUE(h);
+  auto result = client->async_get_result(h);
+  pump(750ms);
+  ASSERT_TRUE(runtime->stopRequested());
+  const auto token = runtime->stop_request.load();
+  stopAck(); ASSERT_TRUE(wait(result));
+  ASSERT_EQ(result.get().result->reason, MotionStatus::TIMED_OUT);
+  pump(180ms);
+  EXPECT_TRUE(runtime->stopRequested());
+  EXPECT_TRUE(enable(false)->success);
+  EXPECT_EQ(runtime->stop_request.load(), token);
+  EXPECT_TRUE(server->holdingForHandoff(runtime->activation_epoch.load()));
+}
+
+TEST_F(StandardStreamDisableTest, NewMotionDoesNotInheritReleasedTimeout) {
+  auto g = goal(); g.timeout = .25;
+  auto h = send(g); ASSERT_TRUE(h);
+  auto result = client->async_get_result(h);
+  pump(350ms);
+  ASSERT_TRUE(runtime->stopRequested());
+  stopAck(); ASSERT_TRUE(wait(result));
+  ASSERT_EQ(result.get().result->reason, MotionStatus::TIMED_OUT);
+  pump(550ms);
+  ASSERT_FALSE(runtime->stopRequested());
+  ASSERT_TRUE(reference->requestReset(Eigen::Map<const Eigen::Matrix<double, 7, 1>>(sample.pose.data()), 10));
+  pump(50ms); ASSERT_TRUE(reference->resetReady());
+  sample.state = MotionStatus::IDLE; sample.stop_ack = 0;
+  reference->setAcceptingTargets(true);
+  refresh();
+  auto next = send(goal()); ASSERT_TRUE(next);
+  auto canceled = client->async_get_result(next);
+  EXPECT_FALSE(enable(false)->success);
+  stopAck(); ASSERT_TRUE(wait(canceled));
+  pump(180ms);
+  ASSERT_TRUE(enable(false)->success);
+  EXPECT_FALSE(server->holdingForHandoff(runtime->activation_epoch.load()));
+}
+
+TEST_F(StandardStreamDisableTest, LastGoodSampleStillReportsWhyDwellWasInterrupted) {
+  auto g=goal(); g.timeout=.65; g.settle_time=.5;
+  auto h=send(g); ASSERT_TRUE(h); auto result=client->async_get_result(h);
+  sample.pose[2]=.31; sample.reference_time=100;
+  sample.speeds.values[MotionSpeeds::TcpAngular]=.04;
+  pump(400ms); sample.speeds.values.fill(0); pump(350ms);
+  stopAck(); ASSERT_TRUE(wait(result));
+  const auto& text=result.get().result->message;
+  for (auto key : {"not_met=[ settle_time", "last_interruption_age_s=", "tcp_rad_s=0.04/0.03(FAIL)"})
+    EXPECT_NE(text.find(key),std::string::npos) << text;
+}
+
+TEST_F(StandardStreamDisableTest, DuplicateStaleInvalidOrMovingFeedbackCannotCompleteStop) {
+  ASSERT_FALSE(enable(false)->success);
+  stopAck(); refresh();
+  pump(130ms,false);
+  EXPECT_FALSE(enable(false,false)->success);  // Same sample repeated for longer than the dwell.
+  pump(100ms,false);
+  auto stale=enable(false,false);
+  EXPECT_FALSE(stale->success);
+  EXPECT_NE(stale->message.find("stale feedback"),std::string::npos);
+  sample.speeds.valid=false; pump(120ms); EXPECT_FALSE(enable(false)->success);
+  sample.speeds.valid=true; sample.gripper_speed=.03; pump(120ms);
+  EXPECT_FALSE(enable(false)->success);
+  sample.gripper_speed=0; sample.stop_ack=0; pump(140ms);
+  EXPECT_FALSE(enable(false)->success);
+  pump(2150ms);
+  EXPECT_EQ(latest_status.reason, MotionStatus::STOP_UNCONFIRMED);
+  EXPECT_TRUE(runtime->stopRequested());
+  EXPECT_FALSE(enable(false)->success);
+  stopAck(); pump(50ms);
+  EXPECT_FALSE(enable(false)->success);
+  sample.speeds.values[MotionSpeeds::ArmJoint]=.2; pump(70ms);
+  EXPECT_FALSE(enable(false)->success);
+  sample.speeds.values.fill(0); pump(20ms);
+  EXPECT_FALSE(enable(false)->success);
+  pump(180ms);
+  interruptQuietWindow();
+  EXPECT_TRUE(enable(false)->success);
+}
+
+TEST_F(StandardStreamDisableTest, InterruptedHoldBetweenPollsRestartsStandstill) {
+  ASSERT_FALSE(enable(false)->success);
+  stopAck();
+  for (int interruption = 0; interruption < 4; ++interruption) {
+    pump(180ms);
+    const auto good = sample;
+    switch (interruption) {
+      case 0: sample.stop_ack = 0; break;
+      case 1: sample.speeds.values[MotionSpeeds::ArmJoint] = .2; break;
+      case 2: sample.valid = false; break;
+      case 3: sample.gripper_speed = .03; break;
+    }
+    // Restore the latest snapshot before the service call. A single bad
+    // control cycle must still invalidate all previous quiet time.
+    refresh();
+    sample = good;
+    refresh();
+    ASSERT_FALSE(enable(false)->success) << interruption;
+  }
+  pump(180ms);
+  EXPECT_TRUE(enable(false)->success);
+}
+
+TEST_F(StandardStreamDisableTest, DeadlineHoldDoesNotAcceptFaultedOrUnacknowledgedFeedback) {
+  auto g=goal(); g.timeout=.25;
+  auto h=send(g); ASSERT_TRUE(h); auto result=client->async_get_result(h);
+  pump(350ms);
+  EXPECT_FALSE(enable(false)->success);
+  stopAck(); sample.reason=MotionStatus::COLLISION_BLOCKED;
+  ASSERT_TRUE(wait(result));
+  EXPECT_EQ(result.get().result->reason, MotionStatus::TIMED_OUT);
+  pump(180ms);
+  EXPECT_EQ(latest_status.state, MotionStatus::FAULT);
+  EXPECT_EQ(latest_status.reason, MotionStatus::COLLISION_BLOCKED);
+  EXPECT_NE(latest_status.message.find("Collision"), std::string::npos);
+  EXPECT_FALSE(enable(false)->success);
+  sample.valid = false;
+  pump(100ms);
+  EXPECT_EQ(latest_status.state, MotionStatus::FAULT);
+  EXPECT_EQ(latest_status.reason, MotionStatus::FEEDBACK_UNAVAILABLE);
+  EXPECT_FALSE(latest_status.feedback_valid);
+  sample.valid = true;
+  pump(100ms);
+  EXPECT_FALSE(enable(false)->success);
+  EXPECT_TRUE(runtime->stopRequested());
+  runtime->active=false;
+  EXPECT_FALSE(enable(false)->success);
+  runtime->stopped_epoch=runtime->activation_epoch.load();
+  pump(80ms);
+  EXPECT_FALSE(runtime->stopRequested());
+  EXPECT_FALSE(runtime->canReconfigure());
 }
 TEST_F(StandardStreamDisableTest, InactiveReadyProfileRequiresLifecycleHoldConfirmation) {
   runtime->active=false;

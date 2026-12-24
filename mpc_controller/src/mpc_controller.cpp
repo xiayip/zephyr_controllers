@@ -148,7 +148,9 @@ namespace zephyr::mpc
             motion_fault_ = MotionStatus::POLICY_FAILED;
         if (motion_runtime_->streamExpired(motionSteadyNs())) {
             motion_runtime_->stream_enabled.store(false);
-            motion_fault_ = MotionStatus::TIMED_OUT;
+            // A stream timeout permits a guarded return. Never downgrade a
+            // latched control fault to that recoverable reason.
+            if (motion_fault_ == MotionStatus::NONE) motion_fault_ = MotionStatus::TIMED_OUT;
         }
         if (execution_->consumeFailure()) {
             motion_fault_ = MotionStatus::SOLVER_FAILED;
@@ -157,7 +159,7 @@ namespace zephyr::mpc
             motion_fault_ = MotionStatus::REFERENCE_FAILED;
         }
         const auto collision = ctrl_comp_->collisionStatus();
-        if (valid && motion_fault_ == MotionStatus::NONE &&
+        if (valid && (motion_fault_ == MotionStatus::NONE || motion_fault_ == MotionStatus::TIMED_OUT) &&
             collision != CollisionStatus::Safe && collision != CollisionStatus::Pending)
         {
             motion_fault_ = MotionStatus::COLLISION_BLOCKED;
@@ -173,9 +175,11 @@ namespace zephyr::mpc
             collision_feedback_fault_ = false;
         const auto stop_token = motion_runtime_->stop_request.load();
         const bool action_stop = stop_token != motion_runtime_->stop_release.load();
+        const bool handoff = motion_server_->holdingForHandoff(motion_runtime_->activation_epoch.load());
         bool held = false;
         bool ready = false;
-        if (!valid || collision == CollisionStatus::Pending || motion_fault_ != MotionStatus::NONE || action_stop)
+        if (!valid || collision == CollisionStatus::Pending || motion_fault_ != MotionStatus::NONE ||
+            action_stop || handoff)
         {
             held = execution_->hold();
         }
@@ -227,6 +231,7 @@ namespace zephyr::mpc
             sample.state = MotionStatus::FAULT;
             sample.reason = MotionStatus::FEEDBACK_UNAVAILABLE;
         } else if (sample.reason != MotionStatus::NONE) sample.state = MotionStatus::FAULT;
+        else if (handoff) sample.state = MotionStatus::STOPPING;
         else sample.state = ready ?
             MotionStatus::IDLE : MotionStatus::INITIALIZING;
         motion_runtime_->samples.tryWrite(sample);

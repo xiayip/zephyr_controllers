@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <mpc_controller/control/ControlSafety.h>
 #include <mpc_controller/control/MeasuredMotion.h>
@@ -24,6 +25,7 @@ inline double motionTimeoutSeconds(double requested, double reference_duration, 
 }
 // One bounded snapshot from the control loop. No ROS publishing or Action work in RT.
 struct MotionSample {
+  using SpeedLimits = std::array<double, MotionSpeeds::Count>;
   std::array<double, 7> pose{0, 0, 0, 0, 0, 0, 1};
   std::array<double, 32> whole_body_state{}; // Bounded RT snapshot; model order.
   size_t whole_body_size{0};
@@ -40,9 +42,64 @@ struct MotionSample {
   uint16_t reason{MotionStatus::NONE};
   bool valid{false};
   bool collision_feedback_unavailable{false};
+  bool belowSettleLimits(const SpeedLimits& limits) const {
+    if (!speeds.valid || !std::isfinite(gripper_speed) || gripper_speed < 0 || gripper_speed > 0.02)
+      return false;
+    for (size_t i = 0; i < limits.size(); ++i)
+      if (!std::isfinite(speeds.values[i]) || speeds.values[i] < 0 || speeds.values[i] > limits[i])
+        return false;
+    return true;
+  }
+};
+
+// The sole RT writer sees every cycle, including short interruptions between
+// status polls and samples dropped when the nonblocking mailbox is busy.
+class MotionSamples {
+public:
+  static constexpr int64_t max_gap_ns = 100000000;
+  MotionSample::SpeedLimits settle_limits{0.005, 0.03, 0.03, 0.01, 0.03}; // configuration only
+
+  bool tryWrite(const MotionSample& sample) {
+    if (!sample.stop_ack || !sample.valid || sample.received_ns <= 0 ||
+        !sample.belowSettleLimits(settle_limits)) {
+      if (last_ack_) quiet_since_.store(0);
+      last_ack_ = 0;
+    } else {
+      if (sample.stop_ack != last_ack_ || sample.activation_epoch != last_epoch_ ||
+          sample.reason != last_reason_ || sample.received_ns < last_ns_ ||
+          sample.received_ns - last_ns_ > max_gap_ns)
+        quiet_since_.store(sample.received_ns);
+      last_ack_ = sample.stop_ack;
+      last_epoch_ = sample.activation_epoch;
+      last_reason_ = sample.reason;
+      last_ns_ = sample.received_ns;
+    }
+    // A busy status mailbox must not hide the last RT fault at deactivation.
+    const bool reconnect = sample.reason == MotionStatus::COLLISION_BLOCKED &&
+                           sample.collision_feedback_unavailable;
+    const bool allowed = sample.valid && (sample.reason == MotionStatus::NONE ||
+                                         sample.reason == MotionStatus::TIMED_OUT || reconnect);
+    needs_reconnect_.store(reconnect, std::memory_order_relaxed);
+    allowed_epoch_.store(allowed ? sample.activation_epoch : 0, std::memory_order_release);
+    return mailbox_.tryWrite(sample);
+  }
+  MotionSample read() const { return mailbox_.read(); }
+  int64_t quietSince() const { return quiet_since_.load(); }
+  bool canReconfigure(uint64_t epoch, const std::function<bool()>& feedback_ready) const {
+    if (allowed_epoch_.load(std::memory_order_acquire) != epoch) return false;
+    return !needs_reconnect_.load(std::memory_order_relaxed) || (feedback_ready && feedback_ready());
+  }
+private:
+  std::atomic<uint64_t> allowed_epoch_{0};
+  std::atomic_bool needs_reconnect_{false};
+  TryWriteMailbox<MotionSample> mailbox_;
+  std::atomic<int64_t> quiet_since_{0};
+  uint64_t last_ack_{0}, last_epoch_{0};
+  uint16_t last_reason_{MotionStatus::NONE};
+  int64_t last_ns_{0};
 };
 struct MotionRuntime {
-  TryWriteMailbox<MotionSample> samples;
+  MotionSamples samples;
   std::atomic<uint64_t> stop_request{0}, stop_release{0};
   // Inactivity alone is not evidence that the final hold command was delivered.
   std::atomic_bool active{false};
@@ -83,15 +140,7 @@ struct MotionRuntime {
     if (active.load() || stream_enabled.load() || stopRequested() || stopped_epoch.load() != epoch)
       return false;
     if (epoch == 0) return true; // Configured but never owned any command interfaces.
-    const auto sample = samples.read();
-    // Inactive controllers no longer update feedback. Inspect the final RT result,
-    // not the wall-clock age of the status publisher's retired sample.
-    if (sample.activation_epoch != epoch || !sample.valid) return false;
-    if (sample.reason == MotionStatus::NONE || sample.reason == MotionStatus::TIMED_OUT) return true;
-    // A missing external joint is not a collision. Reactivation still starts
-    // with a fresh collision check before any tracking output can be enabled.
-    return sample.reason == MotionStatus::COLLISION_BLOCKED && sample.collision_feedback_unavailable &&
-        collision_feedback_ready && collision_feedback_ready();
+    return samples.canReconfigure(epoch, collision_feedback_ready);
   }
   // Input ownership is independent of the selected joint output algorithm.
   bool streamOutputAllowed() const {

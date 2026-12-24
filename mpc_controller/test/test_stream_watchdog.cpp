@@ -3,6 +3,40 @@
 #include <mpc_controller/control/MotionRuntime.h>
 using namespace zephyr::mpc;
 
+TEST(MotionSamples, QuietIntervalTracksEveryHoldCycleAndConfiguredSpeedLimit) {
+  MotionSamples samples;
+  samples.settle_limits[MotionSpeeds::ArmJoint] = .01;
+  MotionSample s;
+  s.valid = s.speeds.valid = true;
+  s.stop_ack = 1;
+  s.activation_epoch = 2;
+  auto check = [&](int64_t time_ms, int64_t start_ms) {
+    s.received_ns = time_ms * 1000000;
+    ASSERT_TRUE(samples.tryWrite(s));
+    EXPECT_EQ(samples.quietSince(), start_ms * 1000000);
+  };
+  check(1, 1);
+  check(51, 1);
+  s.speeds.values[MotionSpeeds::ArmJoint] = .02;
+  check(56, 0);
+  s.speeds.values[MotionSpeeds::ArmJoint] = .01;
+  check(61, 61);
+  s.stop_ack = 0;
+  check(66, 0);
+  s.stop_ack = 1;
+  check(71, 71);
+  s.reason = MotionStatus::SOLVER_FAILED;
+  check(76, 76);
+  s.reason = MotionStatus::NONE;
+  check(81, 81);
+  s.activation_epoch++;
+  check(86, 86);
+  s.stop_ack++;
+  check(91, 91);
+  check(192, 192);
+  check(191, 191);
+}
+
 TEST(StreamOwnership, GateIsIndependentOfOutputPolicyAndLegacyIsUnchanged) {
   MotionRuntime runtime;
   EXPECT_TRUE(runtime.streamOutputAllowed());
