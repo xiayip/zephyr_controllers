@@ -11,6 +11,7 @@ namespace tcp_wrench_estimator {
 using Vector = Eigen::Matrix<double, 6, 1>;
 using Matrix = Eigen::Matrix<double, 6, 6>;
 constexpr char kTcp[] = "omni_picker_tcp";
+constexpr char kFlange[] = "zephyr_arm_flange_link";
 constexpr int64_t kResetNs = 100'000'000;
 
 struct Geometry {
@@ -26,6 +27,7 @@ public:
            const std::vector<double> &bias);
   ~ArmModel();
   Geometry evaluate(const Vector &position);
+  Vector flangeWrench(const Vector &tcp_wrench) const;
 
 private:
   struct Impl;

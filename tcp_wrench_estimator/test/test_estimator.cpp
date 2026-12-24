@@ -78,7 +78,12 @@ std::string arm_urdf() {
     <link name="omni_picker_tcp"><inertial><mass value="1"/>
       <inertia ixx="1" iyy="1" izz="1" ixy="0" ixz="0" iyz="0"/>
     </inertial></link>
-    <joint name="tool" type="fixed"><parent link="l6"/><child link="omni_picker_tcp"/>
+    <link name="zephyr_arm_flange_link"/>
+    <joint name="flange" type="fixed">
+      <parent link="l6"/><child link="zephyr_arm_flange_link"/>
+    </joint>
+    <joint name="tool" type="fixed">
+      <parent link="zephyr_arm_flange_link"/><child link="omni_picker_tcp"/>
       <origin xyz="1 0 0" rpy="0 0 1.5707963267948966"/>
     </joint></robot>)";
 }

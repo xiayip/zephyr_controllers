@@ -18,6 +18,7 @@ struct ArmModel::Impl {
   pin::Model model;
   std::unique_ptr<pin::Data> data;
   pin::FrameIndex tcp;
+  Matrix flange_from_tcp;
   Eigen::VectorXd q;
   Eigen::Matrix<double, 6, Eigen::Dynamic> jacobian;
   std::array<int, 6> iq, iv;
@@ -41,6 +42,17 @@ ArmModel::ArmModel(const std::string &description,
   if (!p.model.existFrame(kTcp))
     throw std::invalid_argument("TCP frame not found: " + std::string(kTcp));
   p.tcp = p.model.getFrameId(kTcp);
+  if (!p.model.existFrame(kFlange))
+    throw std::invalid_argument("Flange frame not found: " +
+                                std::string(kFlange));
+  const auto &tcp = p.model.frames[p.tcp];
+  const auto &flange = p.model.frames[p.model.getFrameId(kFlange)];
+  if (flange.parentJoint != tcp.parentJoint)
+    throw std::invalid_argument("Flange and TCP must be rigidly connected");
+  // Pinocchio stores both placements relative to the same moving joint.
+  // Wrenches transform as [R F, R M + p x (R F)].
+  p.flange_from_tcp =
+      (flange.placement.inverse() * tcp.placement).toDualActionMatrix();
   p.model.gravity.setZero();
   p.model.gravity.linear() = Eigen::Map<const Eigen::Vector3d>(gravity.data());
   p.scale = Eigen::Map<const Vector>(scale.data());
@@ -49,7 +61,7 @@ ArmModel::ArmModel(const std::string &description,
       !p.bias.allFinite())
     throw std::invalid_argument("Nonfinite gravity calibration");
 
-  const auto &chain = p.model.supports[p.model.frames[p.tcp].parentJoint];
+  const auto &chain = p.model.supports[tcp.parentJoint];
   // Use the position adapter's joint order for both the calibration and J.
   for (std::size_t i = 0; i < joints.size(); ++i) {
     if (!p.model.existJointName(joints[i]))
@@ -87,5 +99,9 @@ Geometry ArmModel::evaluate(const Vector &position) {
     result.gravity[i] = p.scale[i] * g[p.iv[i]] + p.bias[i];
   }
   return result;
+}
+
+Vector ArmModel::flangeWrench(const Vector &tcp_wrench) const {
+  return impl_->flange_from_tcp * tcp_wrench;
 }
 } // namespace tcp_wrench_estimator

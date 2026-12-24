@@ -57,7 +57,9 @@ public:
         description.data, joints_, params[1].as_double_array(),
         params[2].as_double_array(), params[3].as_double_array());
 
-    output_ = node_.create_publisher<Wrench>("zephyr_arm/tcp_wrench", 5);
+    tcp_output_ = node_.create_publisher<Wrench>("zephyr_arm/tcp_wrench", 5);
+    flange_output_ =
+        node_.create_publisher<Wrench>("zephyr_arm/flange_wrench", 5);
     adapter_ = node_.create_subscription<MitState>(
         "zephyr_arm_position_adapter/mit_state", rclcpp::SensorDataQoS(),
         [this](const MitState &msg) { adapter(msg); });
@@ -153,17 +155,21 @@ private:
             node_.get_logger(), *node_.get_clock(), 5000,
             "Near singular configuration: TCP wrench is poorly constrained");
 
-      Wrench out;
-      out.header.stamp = msg.header.stamp;
-      out.header.frame_id = kTcp;
-      const auto &w = result->wrench;
-      out.wrench.force.x = w[0];
-      out.wrench.force.y = w[1];
-      out.wrench.force.z = w[2];
-      out.wrench.torque.x = w[3];
-      out.wrench.torque.y = w[4];
-      out.wrench.torque.z = w[5];
-      output_->publish(out);
+      const auto message = [&msg](const char *frame, const Vector &w) {
+        Wrench out;
+        out.header.stamp = msg.header.stamp;
+        out.header.frame_id = frame;
+        out.wrench.force.x = w[0];
+        out.wrench.force.y = w[1];
+        out.wrench.force.z = w[2];
+        out.wrench.torque.x = w[3];
+        out.wrench.torque.y = w[4];
+        out.wrench.torque.z = w[5];
+        return out;
+      };
+      tcp_output_->publish(message(kTcp, result->wrench));
+      flange_output_->publish(
+          message(kFlange, model_->flangeWrench(result->wrench)));
       last_sample_ = stamp;
     } catch (const std::exception &e) {
       RCLCPP_WARN_THROTTLE(node_.get_logger(), *node_.get_clock(), 5000,
@@ -178,7 +184,7 @@ private:
   std::deque<std::pair<int64_t, Vector>> references_;
   std::optional<bool> using_adapter_;
   int64_t last_sample_{0};
-  rclcpp::Publisher<Wrench>::SharedPtr output_;
+  rclcpp::Publisher<Wrench>::SharedPtr tcp_output_, flange_output_;
   rclcpp::Subscription<MitState>::SharedPtr adapter_;
   rclcpp::Subscription<JointState>::SharedPtr feedback_;
 };
