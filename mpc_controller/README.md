@@ -965,9 +965,12 @@ MPC 的状态输入、控制指令、几何误差或速度阈值，也不使用�
 
 - `base_pose`：`geometry_msgs/PoseStamped`，位置为平面 x/y，姿态仅 yaw；z/roll/pitch 必须为零。
   frame 必须显式等于 MPC 固定参考系（移动模型通常 `odom`），不接受 `base_link` 等移动系。
-- `posture`：`sensor_msgs/JointState` 的 name/position，支持机械臂关节子集；所有点名称和顺序一致。
-  拒绝重复名、未知关节、非有限值、越模型限位目标以及 velocity/effort。
-  这是关节名义姿态偏好，不是独立下发的关节命令。
+- `posture` 使用 `sensor_msgs/JointState` 的 name/position 表示关节名义姿态偏好，支持机械臂关节子集。
+  所有点的名称和顺序必须一致，拒绝重复名、未知关节、非有限值以及 velocity/effort。
+  `bounded_position` 模式按 `output_policy.position_limit_tolerance` 校验每个点的关节参考，
+  默认容差为 0，最大 0.01 rad。Z2 配置为 0.01 rad，因此 Sleep 时 J2 实测 −0.0084 rad
+  可以作为轨迹起点。求解器使用的姿态目标会限制在原模型范围内，原始反馈和碰撞检查保持不变。
+  超出容差的参考仍会被拒绝。`direct` 模式和夹爪闭合度仍严格按原限位校验。
 
 Action 中 `base_position_weight`、`base_yaw_weight`、`posture_weight` 为全程固定的非负权重
 （0 关闭，当前输入范围 0～1000）；内部新增运行及终端状态代价
@@ -992,6 +995,7 @@ posture 默认只作为软偏好，不要求逐关节精确到位；TCP 误差�
 `TIMED_PATH` 则保留调用方的 `time_from_start`，TCP 与可选全身参考共用相同采样时刻，
 全身状态在相邻样本间线性插值，不使用上述五次进度或参考限速重新定时。启用权重的
 首个状态必须与实测值相差不超过 0.01（位置 m、关节/yaw rad），yaw 取最短角差。
+关节参考在限幅前后都要通过起点检查。
 任务层负责生成速度、加速度和 jerk 合适的剪影；控制器现有输出限幅、反馈、策略时效和碰撞保护仍生效。
 
 完整参考在 executor 构造，TCP 和全身快照在同一求解边界交换，整个 solve 内不可变。

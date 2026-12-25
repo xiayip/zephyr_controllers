@@ -16,6 +16,8 @@ namespace zephyr::mpc {
 
 using namespace ocs2;
 namespace {
+constexpr double kTimedStartTolerance = .01;
+
 vector_t poseVector(const geometry_msgs::msg::Pose &p) {
   vector_t v(7);
   v << p.position.x, p.position.y, p.position.z, p.orientation.x,
@@ -508,6 +510,10 @@ bool TcpReferenceManager::validateWholeBodyGoal(
         (g.base_yaw_weight > 0 && (!std::isfinite(g.base_yaw_tolerance) ||
                                  g.base_yaw_tolerance <= 0 || g.base_yaw_tolerance > M_PI)))
       throw std::invalid_argument("Invalid base arrival tolerance");
+    // Match the bounded arm's encoder allowance, capped at the preset planner's
+    // 0.01 rad ceiling. Direct output and normalized gripper goals stay strict.
+    const double arm_tolerance = configuration_ && configuration_->boundedPosition()
+        ? std::min(.01, configuration_->position_limit_tolerance.load()) : 0.;
     const auto& names = g.whole_body_references.front().posture.name;
     for (const auto& r : g.whole_body_references) {
       if (base) {
@@ -532,7 +538,9 @@ bool TcpReferenceManager::validateWholeBodyGoal(
         if (it == joints_.end() || std::find(names.begin(), names.begin()+i, names[i]) != names.begin()+i)
           throw std::invalid_argument("Unknown or duplicate posture joint " + names[i]);
         const size_t index = it-joints_.begin();
-        if (!std::isfinite(q.position[i]) || q.position[i] < lower_[index] || q.position[i] > upper_[index])
+        const double tolerance = names[i] == gripper_.joint ? 0. : arm_tolerance;
+        if (!std::isfinite(q.position[i]) || q.position[i] < lower_[index] - tolerance ||
+            q.position[i] > upper_[index] + tolerance)
           throw std::invalid_argument("Posture outside model joint limits: " + names[i]);
       }
     }
@@ -542,6 +550,7 @@ bool TcpReferenceManager::validateWholeBodyGoal(
 void TcpReferenceManager::prepareWholeBody(
     const zephyr_msgs::action::ExecuteCartesianMotion::Goal& g, const vector_t& measured,
     vector_array_t& states, vector_t& weights) const {
+  using Goal = zephyr_msgs::action::ExecuteCartesianMotion::Goal;
   std::string error;
   if (!validateWholeBodyGoal(g, error)) throw std::invalid_argument(error);
   if (g.whole_body_references.empty() && !gripper_.enabled()) return;
@@ -551,8 +560,7 @@ void TcpReferenceManager::prepareWholeBody(
   states = {measured}; weights = vector_t::Zero(dim);
   if (gripper_.enabled()) weights[gripper_index_] = gripper_.weight;
   if (mobile_) weights.head<3>() << g.base_position_weight, g.base_position_weight, g.base_yaw_weight;
-  const size_t count = g.mode == zephyr_msgs::action::ExecuteCartesianMotion::Goal::POSE ||
-      g.mode == zephyr_msgs::action::ExecuteCartesianMotion::Goal::RELATIVE ? 1 : g.waypoints.size();
+  const size_t count = g.mode == Goal::POSE || g.mode == Goal::RELATIVE ? 1 : g.waypoints.size();
   for (size_t k = 0; k < count; ++k) {
     const zephyr_msgs::msg::WholeBodyReference empty;
     const auto& r = g.whole_body_references.empty() ? empty : g.whole_body_references[k];
@@ -564,8 +572,20 @@ void TcpReferenceManager::prepareWholeBody(
       if (g.base_yaw_weight > 0) state[2] = 2*std::atan2(p[5], p[6]);
     }
     for (size_t i = 0; i < r.posture.name.size(); ++i) {
-      const size_t j = std::find(joints_.begin(), joints_.end(), r.posture.name[i])-joints_.begin()+offset;
-      state[j] = r.posture.position[i];
+      const size_t index = std::find(joints_.begin(), joints_.end(), r.posture.name[i])-joints_.begin();
+      const size_t j = index + offset;
+      const double q = r.posture.position[i];
+      state[j] = std::clamp(q, lower_[index], upper_[index]);
+      // Check both the caller's sample and the projected target. The BT uses
+      // the exact pre-commit rejection message to authorize a fresh plan.
+      if (k == 0 && g.mode == Goal::TIMED_PATH &&
+          (std::abs(q - measured[j]) > kTimedStartTolerance ||
+           std::abs(state[j] - measured[j]) > kTimedStartTolerance)) {
+        RCLCPP_WARN(node_->get_logger(),
+                    "Timed start mismatch: %s requested=%.7f projected=%.7f measured=%.7f limit=%.4f",
+                    joints_[index].c_str(), q, state[j], measured[j], kTimedStartTolerance);
+        throw std::invalid_argument("Timed state reference start differs from fresh measured state");
+      }
       weights[j] = static_cast<int>(j) == gripper_index_ ? gripper_.weight : g.posture_weight;
     }
     states.push_back(std::move(state));
@@ -662,13 +682,12 @@ bool TcpReferenceManager::startMotion(
       std::shared_ptr<WholeBodyTrajectory> body;
       if (!body_states.empty()) {
         body_states.erase(body_states.begin()); // TIMED_PATH already includes the start sample.
-        for (int j=0; j<body_weights.size(); ++j) {
-          const auto& names = request.whole_body_references.front().posture.name;
-          if (j==gripper_index_ && std::find(names.begin(),names.end(),gripper_.joint)==names.end())
-            continue; // Existing implicit closure hold is not a new requested start.
+        // prepareWholeBody checked every explicitly requested joint. An
+        // implicit gripper hold is not a new start requested by the caller.
+        for (int j=0; mobile_ && j<3; ++j) {
           double delta = body_states.front()[j]-measured_state[j];
-          if (mobile_ && j==2) delta=std::atan2(std::sin(delta),std::cos(delta));
-          if (body_weights[j]>0 && std::abs(delta)>.01)
+          if (j==2) delta=std::atan2(std::sin(delta),std::cos(delta));
+          if (body_weights[j]>0 && std::abs(delta)>kTimedStartTolerance)
             throw std::invalid_argument("Timed state reference start differs from fresh measured state");
         }
         body=makeTimedWholeBodyTrajectory(times,std::move(body_states),body_weights,mobile_ ? 2 : -1);

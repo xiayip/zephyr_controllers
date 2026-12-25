@@ -6,6 +6,7 @@
 #include <mpc_controller/control/TcpReferenceManager.h>
 #include <mpc_controller/control/ContinuousTcpPath.h>
 #include <cmath>
+#include <limits>
 #include <thread>
 
 using namespace zephyr::mpc;
@@ -143,6 +144,69 @@ TEST_F(WholeBodyHandoff, ValidatesModelNamesFramesWeightsAndCount) {
   g=goal(); g.whole_body_references.clear(); EXPECT_FALSE(ref->validateWholeBodyGoal(g,error));
   g=goal(); g.base_yaw_weight=-1; EXPECT_FALSE(ref->validateWholeBodyGoal(g,error));
   g=goal(); g.mode=g.PATH; EXPECT_FALSE(ref->validateWholeBodyGoal(g,error));
+}
+TEST_F(WholeBodyHandoff, BoundedArmAcceptsSleepReboundWithoutMovingModelLimits) {
+  auto arm_node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("bounded_arm_test",
+      rclcpp::NodeOptions().parameter_overrides({
+          {"output_policy.mode", "bounded_position"},
+          {"output_policy.max_velocity", std::vector<double>{1.}},
+          {"output_policy.max_acceleration", std::vector<double>{2.}},
+          {"output_policy.position_limit_tolerance", .01}}));
+  TcpReferenceManager arm(wrapped, "odom", "tcp", 1);
+  arm.configureWholeBody(false, {"joint2"}, vector_t::Zero(1), vector_t::Constant(1, 3.63));
+  arm.subscribe(arm_node);
+  auto g = goal();
+  g.base_yaw_weight = 0.;
+  auto& r = g.whole_body_references.front();
+  r.base_pose.header.frame_id.clear();
+  r.posture.name = {"joint2"};
+  std::string error;
+  for (double q : {-.01, 3.63 + .01}) {
+    r.posture.position = {q};
+    EXPECT_TRUE(arm.validateWholeBodyGoal(g, error)) << error;
+  }
+  for (double q : {-.010001, 3.640001, std::numeric_limits<double>::quiet_NaN(),
+                   std::numeric_limits<double>::infinity()}) {
+    r.posture.position = {q};
+    EXPECT_FALSE(arm.validateWholeBodyGoal(g, error));
+  }
+  arm.mutableConfiguration().position_limit_tolerance = .003;
+  r.posture.position = {-.0084372};
+  EXPECT_FALSE(arm.validateWholeBodyGoal(g, error));
+  arm.mutableConfiguration().position_limit_tolerance = .02;
+  r.posture.position = {-.010001};
+  EXPECT_FALSE(arm.validateWholeBodyGoal(g, error));
+  arm.mutableConfiguration().position_limit_tolerance = .01;
+
+  // The preset starts at measured J2 below zero and takes several samples to re-enter.
+  g.mode = g.TIMED_PATH;
+  g.speed_scale = 1.;
+  g.waypoints = {g.target, g.target, g.target};
+  g.waypoints[0].pose.position.x = pose[0];
+  g.time_from_start = {0., .02, 3.8};
+  r.posture.position = {-.0084372};
+  g.whole_body_references.resize(3, r);
+  g.whole_body_references[1].posture.position = {-.008};
+  g.whole_body_references[2].posture.position = {.34285};
+  arm.setAcceptingTargets(true);
+  ASSERT_TRUE(arm.claimMotion());
+  geometry_msgs::msg::PoseStamped target;
+  double end = 0.;
+  // Projecting before the fresh-start check would hide this 0.0124 rad mismatch.
+  EXPECT_FALSE(arm.startMotion(g, pose, target, end, error, vector_t::Constant(1, .004)));
+  EXPECT_NE(error.find("differs from fresh measured state"), std::string::npos) << error;
+  // The projected start must also be close to the measurement.
+  EXPECT_FALSE(arm.startMotion(g, pose, target, end, error, vector_t::Constant(1, -.012)));
+  const auto measured = vector_t::Constant(1, -.0084372).eval();
+  ASSERT_TRUE(arm.startMotion(g, pose, target, end, error, measured)) << error;
+  arm.preSolverRun(0., 5., measured);
+  const auto body = arm.wholeBodyReference()->solver;
+  ASSERT_TRUE(body);
+  ASSERT_EQ(body->states.size(), 3u);
+  EXPECT_DOUBLE_EQ(body->states[0][0], 0.);
+  EXPECT_DOUBLE_EQ(body->states[1][0], 0.);
+  EXPECT_DOUBLE_EQ(body->states[2][0], .34285);
+  EXPECT_DOUBLE_EQ(g.whole_body_references.front().posture.position[0], -.0084372);
 }
 TEST_F(WholeBodyHandoff, TcpAndBodySwapTogetherAndResetClearsBoth) {
   auto g=goal(); std::string error; double end=0; geometry_msgs::msg::PoseStamped target;

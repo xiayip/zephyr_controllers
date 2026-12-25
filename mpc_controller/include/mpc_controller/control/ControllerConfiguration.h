@@ -112,7 +112,9 @@ public:
   std::string stream_topic, stream_service;
   double command_timeout, max_message_age, start_translation, start_rotation;
   std::vector<double> max_velocity, max_acceleration;
-  double max_tracking_error, reference_response_time, position_limit_tolerance;
+  double max_tracking_error, reference_response_time;
+  // Action admission reads the active allowance across controller reactivations.
+  std::atomic<double> position_limit_tolerance{0.};
 private:
   static void rejectDeprecated(const std::string& name) {
     if (name.rfind("teleop.", 0) == 0)

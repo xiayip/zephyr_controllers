@@ -969,7 +969,7 @@ static void limitBaseCommand(geometry_msgs::msg::Twist& command,
                         limiter_target_[i], position_limiter_.speed[i],
                         interface_->getPinocchioInterface().getModel().lowerPositionLimit[i],
                         interface_->getPinocchioInterface().getModel().upperPositionLimit[i],
-                        pose_reference_manager_->configuration().position_limit_tolerance);
+                        pose_reference_manager_->configuration().position_limit_tolerance.load());
                 holdLastSentPositions();
                 return false;
             }
